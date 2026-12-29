@@ -1,0 +1,122 @@
+from king_bot.config import KingConfig
+from king_bot.database_analytics_bot import DatabaseAnalyticsBot
+from king_bot.global_market_bot import GlobalMarketBot
+from king_bot.greeks_analysis_bot import GreeksAnalysisBot
+from king_bot.ist_timing_controller import ISTTimingController, SessionMode
+from king_bot.news_intelligence_bot import NewsIntelligenceBot
+from king_bot.nse_calendar_bot import NSECalendarBot
+from king_bot.option_chain_bot import OptionChainBot
+from king_bot.paper_trading_engine import PaperTradingEngine
+from king_bot.risk_permission_bot import RiskPermissionBot
+from king_bot.stock_scanner_bot import StockScannerBot
+from king_bot.strategy_engine_bot import StrategyEngineBot
+from king_bot.strike_selection_bot import StrikeSelectionBot
+from king_bot.sudden_event_bot import SuddenEventBot
+from king_bot.technical_analysis_bot import TechnicalAnalysisBot
+from king_bot.telegram_reporting_bot import TelegramReportingBot
+from king_bot.upstox_data_bot import UpstoxMarketDataBot
+
+
+class KingBot:
+    def __init__(self, cfg: KingConfig):
+        self.cfg = cfg
+        self.timer = ISTTimingController()
+        self.data_bot = UpstoxMarketDataBot(cfg.upstox_access_token)
+        self.calendar_bot = NSECalendarBot()
+        self.news_bot = NewsIntelligenceBot()
+        self.global_bot = GlobalMarketBot()
+        self.scanner_bot = StockScannerBot(cfg.fo_stocks)
+        self.ta_bot = TechnicalAnalysisBot()
+        self.strategy_bot = StrategyEngineBot()
+        self.sudden_bot = SuddenEventBot()
+        self.option_chain_bot = OptionChainBot()
+        self.greeks_bot = GreeksAnalysisBot()
+        self.strike_bot = StrikeSelectionBot()
+        self.risk_bot = RiskPermissionBot(cfg.paper_capital, cfg.max_trades_per_day)
+        self.paper_engine = PaperTradingEngine(cfg.paper_capital)
+        self.telegram_bot = TelegramReportingBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
+
+    def run_once(self, expiry_date: str) -> None:
+        now = self.timer.now_ist()
+        mode = self.timer.get_session(now)
+
+        if mode == SessionMode.PRE_MARKET_INTEL:
+            cal = self.calendar_bot.check(now.date())
+            if cal["holiday"]:
+                return
+            self.news_bot.analyze()
+            glob = self.global_bot.analyze()
+            watchlist = self.scanner_bot.build_watchlist({})["top_watchlist"]
+            self.telegram_bot.send_morning_report(
+                date_str=now.strftime("%Y-%m-%d"),
+                ist_time=now.strftime("%I:%M:%S %p"),
+                global_sentiment=glob["global_sentiment"],
+                watchlist=watchlist,
+            )
+            return
+
+        if mode == SessionMode.PRE_OPEN_ANALYSIS:
+            return
+
+        if mode == SessionMode.TRADING_SHUTDOWN:
+            s = self.db_bot.daily_summary()
+            self.telegram_bot.send_eod_report(
+                trades=s["trades"],
+                max_trades=self.cfg.max_trades_per_day,
+                winning=s["winning"],
+                loss=s["loss"],
+                pnl=s["pnl"],
+                best_strategy=s["best_strategy"],
+            )
+            return
+
+        trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
+        perm = self.risk_bot.check(mode, trades_today, self.cfg.allowed_instrument_type)
+        if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED"):
+            return
+
+        active = self.timer.active_strategies(mode)
+        news_items = self.news_bot.analyze()["moneycontrol_news"]
+        headlines = [n["title"] for n in news_items]
+        ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
+
+        for symbol, inst_key in self.cfg.fo_stocks.items():
+            if not self.cfg.upstox_access_token:
+                continue
+            df = self.ta_bot.compute(self.data_bot.get_intraday_candles(inst_key))
+            if df.empty:
+                continue
+
+            signal = self.sudden_bot.detect(symbol, df, headlines) or self.strategy_bot.evaluate(symbol, df, active)
+            if not signal or signal["option_type"] not in self.cfg.allowed_option_types:
+                continue
+
+            chain_raw = self.data_bot.get_option_chain(inst_key, expiry_date)
+            parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
+            quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
+            spot = float(quote.get("last_price") or df["close"].iloc[-1])
+            chosen = self.strike_bot.select(parsed, spot, signal["option_type"], preference="Slight ITM")
+            if not chosen:
+                continue
+
+            _greeks = self.greeks_bot.evaluate(chosen)
+            option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
+            entry_price = float(chosen.get("ltp") or quote.get("last_price") or 0.0)
+            trade = self.paper_engine.open_paper_trade(
+                symbol=symbol,
+                option_label=option_label,
+                strike_type="Slight ITM",
+                strategy=signal["strategy"],
+                risk=perm["risk"],
+                entry_price=entry_price,
+                qty=1,
+            )
+            self.db_bot.record_trade(trade)
+            self.telegram_bot.send_trade_report(trade)
+
+
+if __name__ == "__main__":
+    cfg = KingConfig()
+    bot = KingBot(cfg)
+    bot.run_once(expiry_date=cfg.expiry_date)
