@@ -1,3 +1,5 @@
+import os
+
 from king_bot.config import KingConfig
 from king_bot.database_analytics_bot import DatabaseAnalyticsBot
 from king_bot.global_market_bot import GlobalMarketBot
@@ -34,8 +36,30 @@ class KingBot:
         self.strike_bot = StrikeSelectionBot()
         self.risk_bot = RiskPermissionBot(cfg.paper_capital, cfg.max_trades_per_day)
         self.paper_engine = PaperTradingEngine(cfg.paper_capital)
-        self.telegram_bot = TelegramReportingBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        extra_ids = [
+            v.strip()
+            for k in ("TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_ID", "TELEGRAM_CHANNEL_ID")
+            for v in (os.getenv(k, "") or "").split(",")
+            if v.strip()
+        ]
+        self.telegram_bot = TelegramReportingBot(
+            cfg.telegram_bot_token,
+            cfg.telegram_chat_id,
+            chat_ids=extra_ids or None,
+        )
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
+
+    def _send_news_brief(self, now, news_items: list[dict]) -> None:
+        titles = [
+            (n.get("title") or "").strip()[:85]
+            for n in (news_items or [])
+            if (n.get("title") or "").strip()
+        ][:6]
+        if not titles:
+            return
+        lines = [f"Date: {now.strftime('%Y-%m-%d')} | {now.strftime('%I:%M:%S %p')} IST"]
+        lines.extend(f"{i + 1}. {t}" for i, t in enumerate(titles))
+        self.telegram_bot.send_png("KING BOT NEWS BRIEF", lines)
 
     def run_once(self, expiry_date: str) -> None:
         now = self.timer.now_ist()
@@ -45,7 +69,7 @@ class KingBot:
             cal = self.calendar_bot.check(now.date())
             if cal["holiday"]:
                 return
-            self.news_bot.analyze()
+            news_res = self.news_bot.analyze() or {}
             glob = self.global_bot.analyze()
             watchlist = self.scanner_bot.build_watchlist({})["top_watchlist"]
             self.telegram_bot.send_morning_report(
@@ -54,6 +78,7 @@ class KingBot:
                 global_sentiment=glob["global_sentiment"],
                 watchlist=watchlist,
             )
+            self._send_news_brief(now, news_res.get("moneycontrol_news", []))
             return
 
         if mode == SessionMode.PRE_OPEN_ANALYSIS:
