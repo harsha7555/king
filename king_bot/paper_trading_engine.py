@@ -1,19 +1,17 @@
 from datetime import datetime
-from king_bot.ist_timing_controller import IST
+from typing import Any
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class PaperTradingEngine:
-    def __init__(
-        self,
-        capital: float = 100_000.0,
-        stop_loss_pct: float = 0.25,
-        target_pct: float = 0.50,
-    ):
+    """Tracks paper positions, exits, and EOD square-off while preserving expiry, OI, and volume."""
+
+    def __init__(self, capital: float = 100000.0):
         self.capital = float(capital)
-        self.stop_loss_pct = float(stop_loss_pct)
-        self.target_pct = float(target_pct)
-        self.open_positions: list[dict] = []
-        self.closed_trades: list[dict] = []
+        self.open_positions: list[dict[str, Any]] = []
+        self.closed_trades: list[dict[str, Any]] = []
 
     def open_paper_trade(
         self,
@@ -23,12 +21,17 @@ class PaperTradingEngine:
         strategy: str,
         risk: str,
         entry_price: float,
-        qty: int,
-    ) -> dict:
-        entry = float(entry_price)
-        quantity = int(qty)
-        trade = {
-            "ist_time": datetime.now(IST).strftime("%I:%M:%S %p"),
+        qty: int = 1,
+        expiry: str = "",
+        oi: int = 0,
+        volume: int = 0,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        now = datetime.now(IST)
+        trade: dict[str, Any] = {
+            "id": f"{symbol}-{int(now.timestamp() * 1000)}",
+            "date": now.strftime("%Y-%m-%d"),
+            "ist_time": now.strftime("%I:%M:%S %p"),
             "stock": symbol,
             "symbol": symbol,
             "option": option_label,
@@ -37,75 +40,65 @@ class PaperTradingEngine:
             "strike_type": strike_type,
             "strategy": strategy,
             "risk": risk,
-            "entry_price": entry,
-            "exit_price": None,
-            "qty": quantity,
-            "status": "OPEN",
-            "exit_reason": "",
+            "expiry": expiry,
+            "oi": int(oi or 0),
+            "volume": int(volume or 0),
+            "entry_price": float(entry_price),
+            "ltp": float(entry_price),
+            "qty": int(qty),
             "pnl": 0.0,
+            "status": "OPEN",
         }
+        trade.update(extra)
         self.open_positions.append(trade)
         return trade
 
-    def close_paper_trade(
-        self,
-        trade: dict,
-        exit_price: float,
-        reason: str = "MANUAL_EXIT",
-    ) -> dict:
-        if trade not in self.open_positions:
-            return trade
+    def evaluate_exits(self, ltp_by_option: dict[str, float]) -> list[dict[str, Any]]:
+        exits: list[dict[str, Any]] = []
+        remaining: list[dict[str, Any]] = []
 
-        exit_px = float(exit_price)
-        entry_px = float(trade.get("entry_price") or 0.0)
-        qty = int(trade.get("qty") or 1)
-        pnl = round((exit_px - entry_px) * qty, 2)
-
-        trade["exit_price"] = exit_px
-        trade["exit_time"] = datetime.now(IST).strftime("%I:%M:%S %p")
-        trade["exit_reason"] = reason
-        trade["pnl"] = pnl
-        trade["status"] = "CLOSED"
-
-        self.open_positions.remove(trade)
-        self.closed_trades.append(trade)
-        self.capital = round(self.capital + pnl, 2)
-        return trade
-
-    def evaluate_exits(self, ltp_by_option: dict[str, float]) -> list[dict]:
-        closed_now: list[dict] = []
-        for trade in list(self.open_positions):
-            option_key = trade.get("option") or trade.get("option_label") or ""
-            ltp = ltp_by_option.get(option_key)
-            if ltp is None or float(ltp) <= 0.0:
+        for pos in self.open_positions:
+            opt_label = pos.get("option") or pos.get("option_label") or ""
+            ltp = ltp_by_option.get(opt_label)
+            if ltp is None or ltp <= 0.0:
+                remaining.append(pos)
                 continue
 
-            entry = float(trade.get("entry_price") or 0.0)
-            if entry <= 0.0:
-                continue
+            entry = float(pos.get("entry_price") or 0.0)
+            qty = int(pos.get("qty") or 1)
+            pnl = (ltp - entry) * qty
+            pos["ltp"] = ltp
+            pos["pnl"] = round(pnl, 2)
 
-            ltp_val = float(ltp)
-            change_pct = (ltp_val - entry) / entry
+            target_hit = entry > 0 and ltp >= entry * 1.25
+            sl_hit = entry > 0 and ltp <= entry * 0.85
+            if target_hit or sl_hit:
+                closed = dict(pos)
+                closed["exit_price"] = ltp
+                closed["exit_reason"] = "TARGET_HIT" if target_hit else "SL_HIT"
+                closed["status"] = "CLOSED"
+                exits.append(closed)
+                self.closed_trades.append(closed)
+            else:
+                remaining.append(pos)
 
-            if change_pct <= -self.stop_loss_pct:
-                closed_now.append(self.close_paper_trade(trade, ltp_val, reason="STOP_LOSS"))
-            elif change_pct >= self.target_pct:
-                closed_now.append(self.close_paper_trade(trade, ltp_val, reason="TARGET_HIT"))
-        return closed_now
+        self.open_positions = remaining
+        return exits
 
-    def square_off_all(
-        self,
-        ltp_by_option: dict[str, float],
-        reason: str = "EOD_SQUAREOFF",
-    ) -> list[dict]:
-        closed_now: list[dict] = []
-        for trade in list(self.open_positions):
-            option_key = trade.get("option") or trade.get("option_label") or ""
-            ltp = ltp_by_option.get(option_key)
-            exit_px = (
-                float(ltp)
-                if (ltp is not None and float(ltp) > 0.0)
-                else float(trade.get("entry_price") or 0.0)
-            )
-            closed_now.append(self.close_paper_trade(trade, exit_px, reason=reason))
-        return closed_now
+    def square_off_all(self, ltp_by_option: dict[str, float], reason: str = "EOD_SQUAREOFF") -> list[dict[str, Any]]:
+        squared: list[dict[str, Any]] = []
+        for pos in self.open_positions:
+            opt_label = pos.get("option") or pos.get("option_label") or ""
+            entry = float(pos.get("entry_price") or 0.0)
+            exit_px = float(ltp_by_option.get(opt_label) or pos.get("ltp") or entry)
+            qty = int(pos.get("qty") or 1)
+            closed = dict(pos)
+            closed["exit_price"] = exit_px
+            closed["pnl"] = round((exit_px - entry) * qty, 2)
+            closed["exit_reason"] = reason
+            closed["status"] = "CLOSED"
+            squared.append(closed)
+            self.closed_trades.append(closed)
+
+        self.open_positions = []
+        return squared
