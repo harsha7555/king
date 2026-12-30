@@ -115,7 +115,8 @@ class KingBot:
             inst_key = self.cfg.fo_stocks.get(sym)
             if not inst_key or not opt_label:
                 continue
-            chain_raw = self.data_bot.get_option_chain(inst_key, expiry_date)
+            eff_exp = pos.get("expiry") or self.data_bot.resolve_expiry(inst_key, expiry_date)
+            chain_raw = self.data_bot.get_option_chain(inst_key, eff_exp)
             opt_type = "CE" if opt_label.endswith("CE") else "PE" if opt_label.endswith("PE") else "CE"
             parsed = self.option_chain_bot.parse_chain(chain_raw, opt_type)
             for row in parsed or []:
@@ -136,6 +137,9 @@ class KingBot:
         strike_type: str,
         strategy: str,
         risk: str,
+        expiry: str,
+        oi: int,
+        volume: int,
     ) -> dict:
         out = dict(trade or {})
         out.setdefault("ist_time", now.strftime("%I:%M:%S %p"))
@@ -147,6 +151,9 @@ class KingBot:
         out.setdefault("strike_type", strike_type)
         out.setdefault("strategy", strategy)
         out.setdefault("risk", risk)
+        out.setdefault("expiry", expiry)
+        out.setdefault("oi", oi)
+        out.setdefault("volume", volume)
         out.setdefault("status", "OPEN")
         return out
 
@@ -247,13 +254,14 @@ class KingBot:
                 scan_notes.append(note)
                 continue
 
-            chain_raw = self.data_bot.get_option_chain(inst_key, expiry_date)
+            eff_expiry = self.data_bot.resolve_expiry(inst_key, expiry_date)
+            chain_raw = self.data_bot.get_option_chain(inst_key, eff_expiry)
             parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
             quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
             spot = float(quote.get("last_price") or df["close"].iloc[-1])
             chosen = self.strike_bot.select(parsed, spot, signal["option_type"], preference="Slight ITM")
             if not chosen:
-                note = f"{symbol}: SIGNAL={signal['strategy']}({signal['option_type']}) spot={spot:.2f} -> NO_STRIKE"
+                note = f"{symbol}: SIGNAL={signal['strategy']}({signal['option_type']}) exp={eff_expiry} spot={spot:.2f} -> NO_STRIKE"
                 _log(f"Scan -> {note}")
                 scan_notes.append(note)
                 continue
@@ -264,9 +272,12 @@ class KingBot:
             except (TypeError, ValueError):
                 entry_price = 0.0
 
+            oi_val = int(chosen.get("oi") or 0)
+            vol_val = int(chosen.get("volume") or 0)
+            row_exp = chosen.get("expiry") or eff_expiry
             option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
             if entry_price <= 0.0:
-                msg = f"{symbol} {option_label} (ltp={raw_ltp})"
+                msg = f"{symbol} {option_label} exp={row_exp} (ltp={raw_ltp},oi={oi_val},vol={vol_val})"
                 _log(f"Scan -> ZERO_LTP_SKIP: {msg}")
                 scan_notes.append(f"{symbol}: ZERO_LTP {option_label}")
                 zero_ltp_contracts.append(msg)
@@ -290,8 +301,14 @@ class KingBot:
                 strike_type="Slight ITM",
                 strategy=signal["strategy"],
                 risk=perm["risk"],
+                expiry=row_exp,
+                oi=oi_val,
+                volume=vol_val,
             )
-            _log(f"TRADE OPENED -> {symbol} {option_label} @ Rs.{entry_price} | strategy={signal['strategy']}")
+            _log(
+                f"TRADE OPENED -> {symbol} {option_label} exp={row_exp} @ Rs.{entry_price} "
+                f"| oi={oi_val} vol={vol_val} | strategy={signal['strategy']}"
+            )
             scan_notes.append(f"{symbol}: OPENED {option_label} @ {entry_price}")
             self.db_bot.record_trade(trade)
             self.telegram_bot.send_trade_report(trade)
