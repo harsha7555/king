@@ -29,7 +29,7 @@ def _to_int(val: Any, default: int = 0) -> int:
 
 
 class OptionChainBot:
-    """Parses Upstox option-chain payloads into normalized CE/PE rows with LTP & volume."""
+    """Parses Upstox option-chain payloads (list or dict) into normalized CE/PE rows with LTP & volume."""
 
     def _extract_leg(self, leg_data: dict[str, Any]) -> dict[str, Any]:
         market_data = leg_data.get("market_data") or leg_data.get("marketData") or {}
@@ -74,22 +74,22 @@ class OptionChainBot:
         opt_type = (option_type or "CE").upper().strip()
         rows: list[dict[str, Any]] = []
 
-        if not isinstance(chain_raw, dict):
-            _log(f"parse_chain({opt_type}): chain_raw is not a dict (type={type(chain_raw).__name__})")
+        if isinstance(chain_raw, list):
+            entries = chain_raw
+        elif isinstance(chain_raw, dict):
+            data = chain_raw.get("data")
+            if isinstance(data, dict):
+                entries = data.get("data") or data.get("option_chain") or data.get("records") or []
+            elif isinstance(data, list):
+                entries = data
+            else:
+                entries = chain_raw.get("option_chain") or chain_raw.get("records") or []
+        else:
+            _log(f"parse_chain({opt_type}): unsupported chain_raw type={type(chain_raw).__name__}")
             return rows
 
-        data = chain_raw.get("data")
-        if isinstance(data, dict):
-            entries = data.get("data") or data.get("option_chain") or data.get("records") or []
-        elif isinstance(data, list):
-            entries = data
-        else:
-            entries = chain_raw.get("option_chain") or chain_raw.get("records") or []
-
         if not isinstance(entries, list) or not entries:
-            top_keys = list(chain_raw.keys())
-            data_keys = list(data.keys()) if isinstance(data, dict) else type(data).__name__
-            _log(f"parse_chain({opt_type}): empty/unrecognized chain | top_keys={top_keys} data_keys={data_keys}")
+            _log(f"parse_chain({opt_type}): empty option chain entries")
             return rows
 
         zero_ltp_count = 0
