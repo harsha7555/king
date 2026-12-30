@@ -40,6 +40,7 @@ jobs:
 
       - name: Run KING BOT live paper trading cycle
         env:
+          PYTHONUNBUFFERED: "1"
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -48,8 +49,9 @@ jobs:
           EXPIRY_DATE: ${{ github.event.inputs.expiry_date || '2026-12-31' }}
           KING_CONTINUOUS: "1"
           KING_LOOP_SECONDS: "60"
+          KING_TELEGRAM_LOG_PING: "1"
         run: |
-          python -m king_bot.main
+          python -u -m king_bot.main
 
       - name: Persist SQLite database and state
         if: always()
