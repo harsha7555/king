@@ -1,4 +1,7 @@
 import os
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from king_bot.config import KingConfig
 from king_bot.database_analytics_bot import DatabaseAnalyticsBot
@@ -17,6 +20,8 @@ from king_bot.sudden_event_bot import SuddenEventBot
 from king_bot.technical_analysis_bot import TechnicalAnalysisBot
 from king_bot.telegram_reporting_bot import TelegramReportingBot
 from king_bot.upstox_data_bot import UpstoxMarketDataBot
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class KingBot:
@@ -61,6 +66,20 @@ class KingBot:
         lines.extend(f"{i + 1}. {t}" for i, t in enumerate(titles))
         self.telegram_bot.send_png("KING BOT NEWS BRIEF", lines)
 
+    def _normalize_trade(self, trade: dict, now, symbol: str, option_label: str, strike_type: str, strategy: str, risk: str) -> dict:
+        out = dict(trade or {})
+        out.setdefault("ist_time", now.strftime("%I:%M:%S %p"))
+        out.setdefault("stock", symbol)
+        out.setdefault("symbol", symbol)
+        out.setdefault("option", option_label)
+        out.setdefault("option_label", option_label)
+        out.setdefault("strike", strike_type)
+        out.setdefault("strike_type", strike_type)
+        out.setdefault("strategy", strategy)
+        out.setdefault("risk", risk)
+        out.setdefault("status", "OPEN")
+        return out
+
     def run_once(self, expiry_date: str) -> None:
         now = self.timer.now_ist()
         mode = self.timer.get_session(now)
@@ -102,8 +121,8 @@ class KingBot:
             return
 
         active = self.timer.active_strategies(mode)
-        news_items = self.news_bot.analyze()["moneycontrol_news"]
-        headlines = [n["title"] for n in news_items]
+        news_items = (self.news_bot.analyze() or {}).get("moneycontrol_news", [])
+        headlines = [n["title"] for n in news_items if n.get("title")]
         ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
 
         for symbol, inst_key in self.cfg.fo_stocks.items():
@@ -128,7 +147,7 @@ class KingBot:
             _greeks = self.greeks_bot.evaluate(chosen)
             option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
             entry_price = float(chosen.get("ltp") or quote.get("last_price") or 0.0)
-            trade = self.paper_engine.open_paper_trade(
+            raw_trade = self.paper_engine.open_paper_trade(
                 symbol=symbol,
                 option_label=option_label,
                 strike_type="Slight ITM",
@@ -137,11 +156,49 @@ class KingBot:
                 entry_price=entry_price,
                 qty=1,
             )
+            trade = self._normalize_trade(
+                raw_trade,
+                now=now,
+                symbol=symbol,
+                option_label=option_label,
+                strike_type="Slight ITM",
+                strategy=signal["strategy"],
+                risk=perm["risk"],
+            )
             self.db_bot.record_trade(trade)
             self.telegram_bot.send_trade_report(trade)
+
+    def run_until_eod(self, expiry_date: str, interval_seconds: int = 60) -> None:
+        eod_sent_date = None
+        while True:
+            now = datetime.now(IST)
+            cal = self.calendar_bot.check(now.date())
+            if cal.get("holiday"):
+                print(f"[KingBot] NSE holiday on {now.date()}; exiting loop.")
+                return
+
+            mode = self.timer.get_session(now)
+            if mode == SessionMode.TRADING_SHUTDOWN and now.hour >= 15 and now.minute >= 30:
+                if eod_sent_date != now.strftime("%Y-%m-%d"):
+                    self.run_once(expiry_date=expiry_date)
+                    eod_sent_date = now.strftime("%Y-%m-%d")
+                print("[KingBot] EOD reached; stopping continuous loop.")
+                return
+
+            try:
+                self.run_once(expiry_date=expiry_date)
+            except Exception as exc:
+                print(f"[KingBot] Loop error at {now.strftime('%H:%M:%S IST')}: {exc}")
+
+            time.sleep(max(10, int(interval_seconds)))
 
 
 if __name__ == "__main__":
     cfg = KingConfig()
     bot = KingBot(cfg)
-    bot.run_once(expiry_date=cfg.expiry_date)
+    continuous = os.getenv("KING_CONTINUOUS", "1").strip().lower() in ("1", "true", "yes")
+    interval_sec = int(os.getenv("KING_LOOP_SECONDS", "60"))
+    if continuous:
+        bot.run_until_eod(expiry_date=cfg.expiry_date, interval_seconds=interval_sec)
+    else:
+        bot.run_once(expiry_date=cfg.expiry_date)
