@@ -24,6 +24,12 @@ from king_bot.upstox_data_bot import UpstoxMarketDataBot
 IST = ZoneInfo("Asia/Kolkata")
 ZERO_LTP_ALERT_THRESHOLD = 2
 ZERO_LTP_COOLDOWN_SECONDS = 600
+SCAN_PING_INTERVAL_SECONDS = 900
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 class KingBot:
@@ -56,6 +62,7 @@ class KingBot:
         )
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
         self._last_zero_ltp_alert_ts = 0.0
+        self._last_scan_ping_ts = 0.0
 
     def _send_news_brief(self, now, news_items: list[dict]) -> None:
         titles = [
@@ -83,6 +90,20 @@ class KingBot:
         lines.extend(f"• {item}" for item in affected[:6])
         lines.append("Action: Trades skipped until valid option LTP returns.")
         self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines, badge="ALERT", accent=(239, 68, 68))
+
+    def _maybe_send_scan_ping(self, now, mode: SessionMode, summary_lines: list[str]) -> None:
+        enabled = os.getenv("KING_TELEGRAM_LOG_PING", "0").strip().lower() in ("1", "true", "yes")
+        if not enabled:
+            return
+        now_ts = time.time()
+        if (now_ts - self._last_scan_ping_ts) < SCAN_PING_INTERVAL_SECONDS:
+            return
+        self._last_scan_ping_ts = now_ts
+        lines = [
+            f"Time: {now.strftime('%I:%M:%S %p')} IST | Mode: {mode.name}",
+            f"Open: {len(self.paper_engine.open_positions)} | Closed: {len(self.paper_engine.closed_trades)}",
+        ] + summary_lines[:5]
+        self.telegram_bot.send_png("KING BOT SCAN LOG", lines, badge="SCAN", accent=(56, 189, 248))
 
     def _fetch_open_position_ltps(self, expiry_date: str) -> dict[str, float]:
         ltp_by_option: dict[str, float] = {}
@@ -132,10 +153,15 @@ class KingBot:
     def run_once(self, expiry_date: str) -> None:
         now = self.timer.now_ist()
         mode = self.timer.get_session(now)
+        _log(
+            f"Cycle start | mode={mode.name} | expiry={expiry_date} | "
+            f"open={len(self.paper_engine.open_positions)} closed={len(self.paper_engine.closed_trades)}"
+        )
 
         if mode == SessionMode.PRE_MARKET_INTEL:
             cal = self.calendar_bot.check(now.date())
             if cal["holiday"]:
+                _log("NSE holiday; skipping pre-market intel.")
                 return
             news_res = self.news_bot.analyze() or {}
             glob = self.global_bot.analyze()
@@ -150,11 +176,14 @@ class KingBot:
             return
 
         if mode == SessionMode.PRE_OPEN_ANALYSIS:
+            _log("Pre-open gating; no paper entries.")
             return
 
         if mode == SessionMode.TRADING_SHUTDOWN:
             eod_ltps = self._fetch_open_position_ltps(expiry_date)
-            for closed_trade in self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF"):
+            squared = self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF")
+            _log(f"EOD shutdown | squared_off={len(squared)}")
+            for closed_trade in squared:
                 self.db_bot.record_trade(closed_trade)
                 self.telegram_bot.send_exit_report(closed_trade)
             s = self.db_bot.daily_summary()
@@ -169,13 +198,25 @@ class KingBot:
             return
 
         open_ltps = self._fetch_open_position_ltps(expiry_date)
-        for closed_trade in self.paper_engine.evaluate_exits(open_ltps):
+        exits = self.paper_engine.evaluate_exits(open_ltps)
+        if exits:
+            exit_summary = [f"{t.get('stock')} {t.get('option')} ({t.get('exit_reason')})" for t in exits]
+            _log(f"Exits triggered: {exit_summary}")
+        for closed_trade in exits:
             self.db_bot.record_trade(closed_trade)
             self.telegram_bot.send_exit_report(closed_trade)
 
         trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
         perm = self.risk_bot.check(mode, trades_today, self.cfg.allowed_instrument_type)
+        _log(
+            f"Risk check | trades_today={trades_today}/{self.cfg.max_trades_per_day} | "
+            f"permission={perm['permission']} | risk={perm['risk']}"
+        )
         if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED"):
+            return
+
+        if not self.cfg.upstox_access_token:
+            _log("SKIP ALL: UPSTOX_ACCESS_TOKEN missing.")
             return
 
         active = self.timer.active_strategies(mode)
@@ -183,16 +224,27 @@ class KingBot:
         headlines = [n["title"] for n in news_items if n.get("title")]
         ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
         zero_ltp_contracts: list[str] = []
+        scan_notes: list[str] = []
 
         for symbol, inst_key in self.cfg.fo_stocks.items():
-            if not self.cfg.upstox_access_token:
-                continue
             df = self.ta_bot.compute(self.data_bot.get_intraday_candles(inst_key))
             if df.empty:
+                note = f"{symbol}: NO_CANDLES (skip)"
+                _log(f"Scan -> {note}")
+                scan_notes.append(note)
                 continue
 
             signal = self.sudden_bot.detect(symbol, df, headlines) or self.strategy_bot.evaluate(symbol, df, active)
-            if not signal or signal["option_type"] not in self.cfg.allowed_option_types:
+            if not signal:
+                note = f"{symbol}: NO_SIGNAL"
+                _log(f"Scan -> {note}")
+                scan_notes.append(note)
+                continue
+
+            if signal["option_type"] not in self.cfg.allowed_option_types:
+                note = f"{symbol}: SIGNAL_{signal['option_type']}_BLOCKED"
+                _log(f"Scan -> {note}")
+                scan_notes.append(note)
                 continue
 
             chain_raw = self.data_bot.get_option_chain(inst_key, expiry_date)
@@ -201,6 +253,9 @@ class KingBot:
             spot = float(quote.get("last_price") or df["close"].iloc[-1])
             chosen = self.strike_bot.select(parsed, spot, signal["option_type"], preference="Slight ITM")
             if not chosen:
+                note = f"{symbol}: SIGNAL={signal['strategy']}({signal['option_type']}) spot={spot:.2f} -> NO_STRIKE"
+                _log(f"Scan -> {note}")
+                scan_notes.append(note)
                 continue
 
             raw_ltp = chosen.get("ltp")
@@ -212,7 +267,8 @@ class KingBot:
             option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
             if entry_price <= 0.0:
                 msg = f"{symbol} {option_label} (ltp={raw_ltp})"
-                print(f"[KingBot] RED ALERT candidate — invalid option LTP: {msg}")
+                _log(f"Scan -> ZERO_LTP_SKIP: {msg}")
+                scan_notes.append(f"{symbol}: ZERO_LTP {option_label}")
                 zero_ltp_contracts.append(msg)
                 continue
 
@@ -235,11 +291,15 @@ class KingBot:
                 strategy=signal["strategy"],
                 risk=perm["risk"],
             )
+            _log(f"TRADE OPENED -> {symbol} {option_label} @ Rs.{entry_price} | strategy={signal['strategy']}")
+            scan_notes.append(f"{symbol}: OPENED {option_label} @ {entry_price}")
             self.db_bot.record_trade(trade)
             self.telegram_bot.send_trade_report(trade)
 
         if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
+
+        self._maybe_send_scan_ping(now, mode, scan_notes)
 
     def run_until_eod(self, expiry_date: str, interval_seconds: int = 60) -> None:
         eod_sent_date = None
@@ -247,7 +307,7 @@ class KingBot:
             now = datetime.now(IST)
             cal = self.calendar_bot.check(now.date())
             if cal.get("holiday"):
-                print(f"[KingBot] NSE holiday on {now.date()}; exiting loop.")
+                _log(f"NSE holiday on {now.date()}; exiting loop.")
                 return
 
             mode = self.timer.get_session(now)
@@ -255,13 +315,13 @@ class KingBot:
                 if eod_sent_date != now.strftime("%Y-%m-%d"):
                     self.run_once(expiry_date=expiry_date)
                     eod_sent_date = now.strftime("%Y-%m-%d")
-                print("[KingBot] EOD reached; stopping continuous loop.")
+                _log("EOD reached; stopping continuous loop.")
                 return
 
             try:
                 self.run_once(expiry_date=expiry_date)
             except Exception as exc:
-                print(f"[KingBot] Loop error at {now.strftime('%H:%M:%S IST')}: {exc}")
+                _log(f"Loop error: {exc}")
 
             time.sleep(max(10, int(interval_seconds)))
 
@@ -271,6 +331,10 @@ if __name__ == "__main__":
     bot = KingBot(cfg)
     continuous = os.getenv("KING_CONTINUOUS", "1").strip().lower() in ("1", "true", "yes")
     interval_sec = int(os.getenv("KING_LOOP_SECONDS", "60"))
+    _log(
+        f"Starting KingBot | continuous={continuous} | interval={interval_sec}s | "
+        f"stocks={list(cfg.fo_stocks.keys())}"
+    )
     if continuous:
         bot.run_until_eod(expiry_date=cfg.expiry_date, interval_seconds=interval_sec)
     else:
