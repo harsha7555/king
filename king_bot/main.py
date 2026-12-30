@@ -3,6 +3,8 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from king_bot.config import KingConfig
 from king_bot.database_analytics_bot import DatabaseAnalyticsBot
 from king_bot.global_market_bot import GlobalMarketBot
@@ -234,7 +236,15 @@ class KingBot:
         scan_notes: list[str] = []
 
         for symbol, inst_key in self.cfg.fo_stocks.items():
-            df = self.ta_bot.compute(self.data_bot.get_intraday_candles(inst_key))
+            raw_candles = self.data_bot.get_intraday_candles(inst_key)
+            ta_out = self.ta_bot.compute(raw_candles)
+            if isinstance(ta_out, pd.DataFrame):
+                df = ta_out
+            elif isinstance(ta_out, list) and ta_out:
+                df = pd.DataFrame(ta_out)
+            else:
+                df = pd.DataFrame()
+
             if df.empty:
                 note = f"{symbol}: NO_CANDLES (skip)"
                 _log(f"Scan -> {note}")
@@ -259,7 +269,15 @@ class KingBot:
             parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
             quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
             spot = float(quote.get("last_price") or df["close"].iloc[-1])
-            chosen = self.strike_bot.select(parsed, spot, signal["option_type"], preference="Slight ITM")
+            chosen = self.strike_bot.select(
+                parsed,
+                spot,
+                signal["option_type"],
+                preference="Slight ITM",
+                min_ltp=self.cfg.min_ltp,
+                min_volume=self.cfg.min_volume,
+                min_oi=self.cfg.min_oi,
+            )
             if not chosen:
                 note = f"{symbol}: SIGNAL={signal['strategy']}({signal['option_type']}) exp={eff_expiry} spot={spot:.2f} -> NO_STRIKE"
                 _log(f"Scan -> {note}")
@@ -292,6 +310,9 @@ class KingBot:
                 risk=perm["risk"],
                 entry_price=entry_price,
                 qty=1,
+                expiry=row_exp,
+                oi=oi_val,
+                volume=vol_val,
             )
             trade = self._normalize_trade(
                 raw_trade,
