@@ -22,8 +22,8 @@ from king_bot.telegram_reporting_bot import TelegramReportingBot
 from king_bot.upstox_data_bot import UpstoxMarketDataBot
 
 IST = ZoneInfo("Asia/Kolkata")
-ZERO_LTP_ALERT_THRESHOLD = 2      # trigger RED ALERT when >= 2 option LTPs are 0 in a cycle
-ZERO_LTP_COOLDOWN_SECONDS = 600   # send at most once every 10 minutes
+ZERO_LTP_ALERT_THRESHOLD = 2
+ZERO_LTP_COOLDOWN_SECONDS = 600
 
 
 class KingBot:
@@ -67,14 +67,13 @@ class KingBot:
             return
         lines = [f"Date: {now.strftime('%Y-%m-%d')} | {now.strftime('%I:%M:%S %p')} IST"]
         lines.extend(f"{i + 1}. {t}" for i, t in enumerate(titles))
-        self.telegram_bot.send_png("KING BOT NEWS BRIEF", lines)
+        self.telegram_bot.send_png("KING BOT NEWS BRIEF", lines, badge="NEWS", accent=(250, 204, 21))
 
     def _send_zero_ltp_red_alert(self, now, affected: list[str]) -> None:
         now_ts = time.time()
         if (now_ts - self._last_zero_ltp_alert_ts) < ZERO_LTP_COOLDOWN_SECONDS:
             return
         self._last_zero_ltp_alert_ts = now_ts
-
         lines = [
             f"IST Time: {now.strftime('%I:%M:%S %p')}",
             "Severity: RED ALERT",
@@ -83,7 +82,29 @@ class KingBot:
         ]
         lines.extend(f"• {item}" for item in affected[:6])
         lines.append("Action: Trades skipped until valid option LTP returns.")
-        self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines)
+        self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines, badge="ALERT", accent=(239, 68, 68))
+
+    def _fetch_open_position_ltps(self, expiry_date: str) -> dict[str, float]:
+        ltp_by_option: dict[str, float] = {}
+        if not self.cfg.upstox_access_token:
+            return ltp_by_option
+        for pos in list(self.paper_engine.open_positions):
+            sym = pos.get("stock") or pos.get("symbol")
+            opt_label = pos.get("option") or pos.get("option_label") or ""
+            inst_key = self.cfg.fo_stocks.get(sym)
+            if not inst_key or not opt_label:
+                continue
+            chain_raw = self.data_bot.get_option_chain(inst_key, expiry_date)
+            opt_type = "CE" if opt_label.endswith("CE") else "PE" if opt_label.endswith("PE") else "CE"
+            parsed = self.option_chain_bot.parse_chain(chain_raw, opt_type)
+            for row in parsed or []:
+                row_label = f"{int(row['strike'])} {row['option_type']}"
+                if row_label == opt_label:
+                    ltp_val = float(row.get("ltp") or 0.0)
+                    if ltp_val > 0.0:
+                        ltp_by_option[opt_label] = ltp_val
+                    break
+        return ltp_by_option
 
     def _normalize_trade(
         self,
@@ -132,6 +153,10 @@ class KingBot:
             return
 
         if mode == SessionMode.TRADING_SHUTDOWN:
+            eod_ltps = self._fetch_open_position_ltps(expiry_date)
+            for closed_trade in self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF"):
+                self.db_bot.record_trade(closed_trade)
+                self.telegram_bot.send_exit_report(closed_trade)
             s = self.db_bot.daily_summary()
             self.telegram_bot.send_eod_report(
                 trades=s["trades"],
@@ -143,6 +168,11 @@ class KingBot:
             )
             return
 
+        open_ltps = self._fetch_open_position_ltps(expiry_date)
+        for closed_trade in self.paper_engine.evaluate_exits(open_ltps):
+            self.db_bot.record_trade(closed_trade)
+            self.telegram_bot.send_exit_report(closed_trade)
+
         trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
         perm = self.risk_bot.check(mode, trades_today, self.cfg.allowed_instrument_type)
         if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED"):
@@ -152,7 +182,6 @@ class KingBot:
         news_items = (self.news_bot.analyze() or {}).get("moneycontrol_news", [])
         headlines = [n["title"] for n in news_items if n.get("title")]
         ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
-
         zero_ltp_contracts: list[str] = []
 
         for symbol, inst_key in self.cfg.fo_stocks.items():
