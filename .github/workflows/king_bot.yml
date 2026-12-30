@@ -2,10 +2,9 @@ name: KING BOT 24/7 Runner
 
 on:
   schedule:
-    - cron: "0 1 * * 1-5"
-    - cron: "*/5 3-10 * * 1-5"
-    - cron: "0 11 * * 1-5"
-    - cron: "0 * * * 0,6"
+    - cron: "0 1 * * 1-5"      # 06:30 AM IST (pre-market)
+    - cron: "45 3 * * 1-5"     # 09:15 AM IST (market open)
+    - cron: "30 9 * * 1-5"     # 03:00 PM IST (EOD / square-off window)
   workflow_dispatch:
     inputs:
       expiry_date:
@@ -16,10 +15,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: king-bot-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   run-king-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 360
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,14 +44,19 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           EXPIRY_DATE: ${{ github.event.inputs.expiry_date || '2026-12-31' }}
+          KING_CONTINUOUS: "1"
+          KING_LOOP_SECONDS: "60"
         run: |
           python -m king_bot.main
 
       - name: Persist SQLite database and state
+        if: always()
         run: |
           git config user.name "king-bot-actions"
           git config user.email "actions@users.noreply.github.com"
+          git pull --rebase --autostash origin main || true
           git add king_bot.db || true
           if ! git diff --staged --quiet; then
             git commit -m "chore: update king_bot.db [skip ci]"
