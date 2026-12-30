@@ -29,7 +29,7 @@ def _to_int(val: Any, default: int = 0) -> int:
 
 
 class OptionChainBot:
-    """Parses Upstox option-chain payloads (list or dict) into normalized CE/PE rows with LTP & volume."""
+    """Parses Upstox option-chain payloads (list or dict) into normalized CE/PE rows with LTP, OI & volume."""
 
     def _extract_leg(self, leg_data: dict[str, Any]) -> dict[str, Any]:
         market_data = leg_data.get("market_data") or leg_data.get("marketData") or {}
@@ -68,6 +68,7 @@ class OptionChainBot:
                 or market_data.get("instrument_key")
                 or ""
             ),
+            "expiry": str(leg_data.get("expiry") or leg_data.get("expiry_date") or ""),
         }
 
     def parse_chain(self, chain_raw: Any, option_type: str) -> list[dict[str, Any]]:
@@ -94,6 +95,7 @@ class OptionChainBot:
 
         zero_ltp_count = 0
         zero_vol_count = 0
+        zero_oi_count = 0
 
         for item in entries:
             if not isinstance(item, dict):
@@ -115,6 +117,8 @@ class OptionChainBot:
                 if not isinstance(leg, dict):
                     continue
                 metrics = self._extract_leg(leg)
+                if not metrics["expiry"]:
+                    metrics["expiry"] = str(item.get("expiry") or item.get("expiry_date") or "")
                 row = {"strike": strike, "option_type": opt_type, **metrics}
             else:
                 row_type = str(item.get("option_type") or item.get("instrument_type") or "").upper()
@@ -127,6 +131,8 @@ class OptionChainBot:
                 zero_ltp_count += 1
             if row["volume"] <= 0:
                 zero_vol_count += 1
+            if row["oi"] <= 0:
+                zero_oi_count += 1
             rows.append(row)
 
         rows.sort(key=lambda r: r["strike"])
@@ -136,6 +142,6 @@ class OptionChainBot:
         ]
         _log(
             f"parse_chain({opt_type}): parsed={len(rows)} | zero_ltp={zero_ltp_count} | "
-            f"zero_vol={zero_vol_count} | sample={sample}"
+            f"zero_vol={zero_vol_count} | zero_oi={zero_oi_count} | sample={sample}"
         )
         return rows
