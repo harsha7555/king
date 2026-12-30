@@ -7,6 +7,13 @@ import requests
 
 IST = ZoneInfo("Asia/Kolkata")
 BASE_URL = "https://api.upstox.com/v2"
+RELATIVE_EXPIRIES = (
+    "current_month",
+    "next_month",
+    "far_month",
+    "current_week",
+    "next_week",
+)
 
 
 def _log(msg: str) -> None:
@@ -15,7 +22,7 @@ def _log(msg: str) -> None:
 
 
 class UpstoxMarketDataBot:
-    """Upstox v2 market data client with expiry discovery, option contracts, OI, and chain fallback."""
+    """Upstox v2 market client with YYYY-MM-DD + relative expiry keywords, OI, and fallback."""
 
     def __init__(self, access_token: str, expiry_cache_ttl: int = 1800):
         self.access_token = (access_token or "").strip()
@@ -30,15 +37,12 @@ class UpstoxMarketDataBot:
         }
 
     def get_available_expiries(self, instrument_key: str) -> list[str]:
-        """Fetch sorted active option expiry dates (YYYY-MM-DD) from /v2/option/contract."""
         if not self.access_token or not instrument_key:
             return []
-
         now_ts = time.time()
         cached = self._expiry_cache.get(instrument_key)
         if cached and (now_ts - cached[0]) < self.expiry_cache_ttl:
             return cached[1]
-
         try:
             resp = requests.get(
                 f"{BASE_URL}/option/contract",
@@ -49,12 +53,9 @@ class UpstoxMarketDataBot:
             if resp.status_code != 200:
                 _log(f"option/contract HTTP {resp.status_code} for {instrument_key}: {resp.text[:220]}")
                 return []
-
-            payload = resp.json() or {}
-            contracts = payload.get("data") or []
+            contracts = (resp.json() or {}).get("data") or []
             if not isinstance(contracts, list):
                 return []
-
             expiries = sorted(
                 {
                     str(c.get("expiry") or c.get("expiry_date") or "").strip()
@@ -68,34 +69,6 @@ class UpstoxMarketDataBot:
             _log(f"option/contract error for {instrument_key}: {exc}")
             return []
 
-    def get_option_contracts(self, instrument_key: str, expiry_date: str | None = None) -> list[dict[str, Any]]:
-        """Fetch option contracts (strikes, option_type, instrument_key, lot_size) for an instrument."""
-        if not self.access_token or not instrument_key:
-            return []
-
-        params: dict[str, Any] = {"instrument_key": instrument_key}
-        if expiry_date:
-            params["expiry_date"] = expiry_date
-
-        try:
-            resp = requests.get(
-                f"{BASE_URL}/option/contract",
-                params=params,
-                headers=self._headers(),
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                _log(
-                    f"option/contract(exp={expiry_date}) HTTP {resp.status_code} "
-                    f"for {instrument_key}: {resp.text[:220]}"
-                )
-                return []
-            data = (resp.json() or {}).get("data") or []
-            return data if isinstance(data, list) else []
-        except Exception as exc:
-            _log(f"option/contract error for {instrument_key} exp={expiry_date}: {exc}")
-            return []
-
     def _fetch_chain_raw(self, instrument_key: str, expiry_date: str) -> list[dict[str, Any]]:
         resp = requests.get(
             f"{BASE_URL}/option/chain",
@@ -104,14 +77,9 @@ class UpstoxMarketDataBot:
             timeout=15,
         )
         if resp.status_code != 200:
-            _log(
-                f"option/chain HTTP {resp.status_code} for {instrument_key} "
-                f"exp={expiry_date}: {resp.text[:220]}"
-            )
+            _log(f"option/chain HTTP {resp.status_code} for {instrument_key} exp={expiry_date}: {resp.text[:220]}")
             return []
-
-        payload = resp.json() or {}
-        data = payload.get("data")
+        data = (resp.json() or {}).get("data")
         if isinstance(data, list):
             return data
         if isinstance(data, dict):
@@ -120,35 +88,33 @@ class UpstoxMarketDataBot:
         return []
 
     def resolve_expiry(self, instrument_key: str, preferred_expiry: str) -> str:
-        """Return preferred_expiry if valid, otherwise nearest active future/current expiry."""
         now_ts = time.time()
         cache_key = (instrument_key, preferred_expiry)
         cached = self._resolved_expiry_cache.get(cache_key)
         if cached and (now_ts - cached[0]) < self.expiry_cache_ttl:
             return cached[1]
 
+        pref = (preferred_expiry or "current_month").strip()
+        if pref in RELATIVE_EXPIRIES:
+            self._resolved_expiry_cache[cache_key] = (now_ts, pref)
+            return pref
+
         expiries = self.get_available_expiries(instrument_key)
         today_ist = datetime.now(IST).strftime("%Y-%m-%d")
-
-        if preferred_expiry and (not expiries or preferred_expiry in expiries):
-            self._resolved_expiry_cache[cache_key] = (now_ts, preferred_expiry)
-            return preferred_expiry
+        if expiries and pref in expiries:
+            self._resolved_expiry_cache[cache_key] = (now_ts, pref)
+            return pref
 
         active = [e for e in expiries if e >= today_ist] or expiries
-        chosen = active[0] if active else preferred_expiry
-        if chosen and chosen != preferred_expiry:
-            _log(
-                f"Expiry fallback for {instrument_key}: requested={preferred_expiry} "
-                f"-> using={chosen} (available={expiries[:4]})"
-            )
+        chosen = active[0] if active else "current_month"
+        if chosen != pref:
+            _log(f"Expiry fallback {instrument_key}: {pref} -> {chosen}")
         self._resolved_expiry_cache[cache_key] = (now_ts, chosen)
         return chosen
 
     def get_option_chain(self, instrument_key: str, expiry_date: str) -> list[dict[str, Any]]:
-        """Fetch option chain (strikes, LTP, volume, OI, Greeks) with automatic expiry fallback."""
         if not self.access_token or not instrument_key:
             return []
-
         try:
             rows = self._fetch_chain_raw(instrument_key, expiry_date)
             if rows:
@@ -156,24 +122,21 @@ class UpstoxMarketDataBot:
 
             expiries = self.get_available_expiries(instrument_key)
             today_ist = datetime.now(IST).strftime("%Y-%m-%d")
-            candidates = [e for e in expiries if e >= today_ist and e != expiry_date]
-            if not candidates:
-                candidates = [e for e in expiries if e != expiry_date]
+            candidates: list[str] = [e for e in expiries if e >= today_ist and e != expiry_date]
+            for kw in ("current_month", "next_month"):
+                if kw != expiry_date and kw not in candidates:
+                    candidates.append(kw)
 
-            _log(
-                f"Empty chain for {instrument_key} exp={expiry_date} | "
-                f"available_expiries={expiries[:6]}"
-            )
-            for fallback_exp in candidates[:3]:
-                fallback_rows = self._fetch_chain_raw(instrument_key, fallback_exp)
-                if fallback_rows:
-                    _log(f"Recovered chain for {instrument_key} using fallback expiry={fallback_exp} ({len(fallback_rows)} rows)")
-                    self._resolved_expiry_cache[(instrument_key, expiry_date)] = (time.time(), fallback_exp)
-                    return fallback_rows
-
+            _log(f"Empty chain {instrument_key} exp={expiry_date}; trying fallbacks={candidates[:4]}")
+            for fb in candidates[:4]:
+                fb_rows = self._fetch_chain_raw(instrument_key, fb)
+                if fb_rows:
+                    _log(f"Recovered chain {instrument_key} using exp={fb} ({len(fb_rows)} rows)")
+                    self._resolved_expiry_cache[(instrument_key, expiry_date)] = (time.time(), fb)
+                    return fb_rows
             return []
         except Exception as exc:
-            _log(f"option/chain error for {instrument_key} exp={expiry_date}: {exc}")
+            _log(f"option/chain error {instrument_key} exp={expiry_date}: {exc}")
             return []
 
     def get_ltp_quotes(self, instrument_keys: list[str]) -> dict[str, dict[str, Any]]:
