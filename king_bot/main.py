@@ -22,6 +22,8 @@ from king_bot.telegram_reporting_bot import TelegramReportingBot
 from king_bot.upstox_data_bot import UpstoxMarketDataBot
 
 IST = ZoneInfo("Asia/Kolkata")
+ZERO_LTP_ALERT_THRESHOLD = 2      # trigger RED ALERT when >= 2 option LTPs are 0 in a cycle
+ZERO_LTP_COOLDOWN_SECONDS = 600   # send at most once every 10 minutes
 
 
 class KingBot:
@@ -53,6 +55,7 @@ class KingBot:
             chat_ids=extra_ids or None,
         )
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
+        self._last_zero_ltp_alert_ts = 0.0
 
     def _send_news_brief(self, now, news_items: list[dict]) -> None:
         titles = [
@@ -66,7 +69,32 @@ class KingBot:
         lines.extend(f"{i + 1}. {t}" for i, t in enumerate(titles))
         self.telegram_bot.send_png("KING BOT NEWS BRIEF", lines)
 
-    def _normalize_trade(self, trade: dict, now, symbol: str, option_label: str, strike_type: str, strategy: str, risk: str) -> dict:
+    def _send_zero_ltp_red_alert(self, now, affected: list[str]) -> None:
+        now_ts = time.time()
+        if (now_ts - self._last_zero_ltp_alert_ts) < ZERO_LTP_COOLDOWN_SECONDS:
+            return
+        self._last_zero_ltp_alert_ts = now_ts
+
+        lines = [
+            f"IST Time: {now.strftime('%I:%M:%S %p')}",
+            "Severity: RED ALERT",
+            "Reason: LTP IS 0 — PROGRAM ERROR (option chain / feed)",
+            f"Affected Contracts ({len(affected)}):",
+        ]
+        lines.extend(f"• {item}" for item in affected[:6])
+        lines.append("Action: Trades skipped until valid option LTP returns.")
+        self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines)
+
+    def _normalize_trade(
+        self,
+        trade: dict,
+        now,
+        symbol: str,
+        option_label: str,
+        strike_type: str,
+        strategy: str,
+        risk: str,
+    ) -> dict:
         out = dict(trade or {})
         out.setdefault("ist_time", now.strftime("%I:%M:%S %p"))
         out.setdefault("stock", symbol)
@@ -125,6 +153,8 @@ class KingBot:
         headlines = [n["title"] for n in news_items if n.get("title")]
         ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
 
+        zero_ltp_contracts: list[str] = []
+
         for symbol, inst_key in self.cfg.fo_stocks.items():
             if not self.cfg.upstox_access_token:
                 continue
@@ -144,9 +174,20 @@ class KingBot:
             if not chosen:
                 continue
 
-            _greeks = self.greeks_bot.evaluate(chosen)
+            raw_ltp = chosen.get("ltp")
+            try:
+                entry_price = float(raw_ltp) if raw_ltp is not None else 0.0
+            except (TypeError, ValueError):
+                entry_price = 0.0
+
             option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
-            entry_price = float(chosen.get("ltp") or quote.get("last_price") or 0.0)
+            if entry_price <= 0.0:
+                msg = f"{symbol} {option_label} (ltp={raw_ltp})"
+                print(f"[KingBot] RED ALERT candidate — invalid option LTP: {msg}")
+                zero_ltp_contracts.append(msg)
+                continue
+
+            _greeks = self.greeks_bot.evaluate(chosen)
             raw_trade = self.paper_engine.open_paper_trade(
                 symbol=symbol,
                 option_label=option_label,
@@ -167,6 +208,9 @@ class KingBot:
             )
             self.db_bot.record_trade(trade)
             self.telegram_bot.send_trade_report(trade)
+
+        if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
+            self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
 
     def run_until_eod(self, expiry_date: str, interval_seconds: int = 60) -> None:
         eod_sent_date = None
