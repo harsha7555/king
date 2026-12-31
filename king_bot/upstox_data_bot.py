@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 import requests
@@ -12,7 +12,7 @@ class UpstoxMarketDataBot:
     def __init__(self, access_token: str, timeout: int = 12):
         self.access_token = (access_token or "").strip()
         self.timeout = timeout
-        self._expiry_cache: dict[str, str] = {}
+        self._expiry_cache: dict[str, dict[str, Any]] = {}
         self._hist_cache: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
 
     def _headers(self) -> dict[str, str]:
@@ -93,11 +93,20 @@ class UpstoxMarketDataBot:
             print(f"[Upstox] Historical error ({instrument_key}, {days}d): {exc}", flush=True)
             return []
 
-    def resolve_expiry(self, instrument_key: str, preferred_expiry: str = "") -> str:
-        if preferred_expiry:
-            return preferred_expiry
-        if instrument_key in self._expiry_cache:
-            return self._expiry_cache[instrument_key]
+    @staticmethod
+    def _extract_expiry_str(contract: dict[str, Any]) -> str:
+        raw = (
+            contract.get("expiry")
+            or contract.get("expiry_date")
+            or contract.get("expiryDate")
+            or ""
+        )
+        s = str(raw).strip()
+        return s[:10] if len(s) >= 10 else s
+
+    def list_expiries(self, instrument_key: str) -> list[str]:
+        if not self.access_token or not instrument_key:
+            return []
         try:
             resp = requests.get(
                 f"{self.BASE_URL}/option/contract",
@@ -110,16 +119,69 @@ class UpstoxMarketDataBot:
             today_str = datetime.now(IST).strftime("%Y-%m-%d")
             expiries = sorted(
                 {
-                    str(c.get("expiry_date") or "")
+                    exp
                     for c in contracts
-                    if str(c.get("expiry_date") or "") >= today_str
+                    if isinstance(c, dict)
+                    for exp in (self._extract_expiry_str(c),)
+                    if len(exp) == 10 and exp >= today_str
                 }
             )
-            chosen = expiries[0] if expiries else today_str
-            self._expiry_cache[instrument_key] = chosen
-            return chosen
-        except Exception:
-            return datetime.now(IST).strftime("%Y-%m-%d")
+            return expiries
+        except Exception as exc:
+            print(f"[Upstox] Expiry list error ({instrument_key}): {exc}", flush=True)
+            return []
+
+    def resolve_expiry_meta(
+        self,
+        instrument_key: str,
+        preferred_expiry: str = "",
+        min_dte: int = 1,
+    ) -> dict[str, Any]:
+        now_ist = datetime.now(IST)
+        today_dt = now_ist.date()
+        today_str = today_dt.isoformat()
+
+        cache_key = f"{instrument_key}:{min_dte}"
+        if not preferred_expiry and cache_key in self._expiry_cache:
+            cached = self._expiry_cache[cache_key]
+            if cached.get("cached_date") == today_str:
+                return cached
+
+        expiries = self.list_expiries(instrument_key)
+        chosen = ""
+        if preferred_expiry and preferred_expiry in expiries:
+            chosen = preferred_expiry
+        elif expiries:
+            eligible = []
+            for exp_str in expiries:
+                try:
+                    dte = (date.fromisoformat(exp_str) - today_dt).days
+                except ValueError:
+                    continue
+                if dte >= min_dte or (dte == 0 and now_ist.hour < 14):
+                    eligible.append((dte, exp_str))
+            chosen = eligible[0][1] if eligible else expiries[0]
+        else:
+            chosen = preferred_expiry or today_str
+
+        try:
+            dte_val = max(0, (date.fromisoformat(chosen) - today_dt).days)
+        except ValueError:
+            dte_val = 0
+
+        meta = {
+            "expiry": chosen,
+            "dte": dte_val,
+            "expiries": expiries,
+            "source": "upstox_contract" if expiries else "fallback_today",
+            "cached_date": today_str,
+        }
+        if not preferred_expiry:
+            self._expiry_cache[cache_key] = meta
+        return meta
+
+    def resolve_expiry(self, instrument_key: str, preferred_expiry: str = "") -> str:
+        return str(self.resolve_expiry_meta(instrument_key, preferred_expiry=preferred_expiry)["expiry"])
 
     def get_option_chain(self, instrument_key: str, expiry_date: str) -> dict[str, Any]:
         if not self.access_token or not instrument_key or not expiry_date:
