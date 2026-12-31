@@ -2,14 +2,17 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from king_bot.charges_bot import UpstoxChargesBot
+
 IST = ZoneInfo("Asia/Kolkata")
 
 
 class PaperTradingEngine:
-    """Tracks paper positions, exits, and EOD square-off while preserving expiry, OI, and volume."""
+    """Tracks paper positions, exits, EOD square-off, and Upstox charges/GST."""
 
-    def __init__(self, capital: float = 100000.0):
+    def __init__(self, capital: float = 100000.0, charges_bot: UpstoxChargesBot | None = None):
         self.capital = float(capital)
+        self.charges_bot = charges_bot or UpstoxChargesBot()
         self.open_positions: list[dict[str, Any]] = []
         self.closed_trades: list[dict[str, Any]] = []
 
@@ -46,12 +49,22 @@ class PaperTradingEngine:
             "entry_price": float(entry_price),
             "ltp": float(entry_price),
             "qty": int(qty),
+            "gross_pnl": 0.0,
+            "charges": 0.0,
+            "gst": 0.0,
             "pnl": 0.0,
             "status": "OPEN",
         }
         trade.update(extra)
         self.open_positions.append(trade)
         return trade
+
+    def _finalize_close(self, pos: dict[str, Any], exit_px: float, reason: str) -> dict[str, Any]:
+        closed = dict(pos)
+        closed["exit_price"] = float(exit_px)
+        closed["exit_reason"] = reason
+        closed["status"] = "CLOSED"
+        return self.charges_bot.attach_to_trade(closed, exit_price=exit_px)
 
     def evaluate_exits(self, ltp_by_option: dict[str, float]) -> list[dict[str, Any]]:
         exits: list[dict[str, Any]] = []
@@ -66,17 +79,14 @@ class PaperTradingEngine:
 
             entry = float(pos.get("entry_price") or 0.0)
             qty = int(pos.get("qty") or 1)
-            pnl = (ltp - entry) * qty
             pos["ltp"] = ltp
-            pos["pnl"] = round(pnl, 2)
+            pos["pnl"] = round((ltp - entry) * qty, 2)
 
             target_hit = entry > 0 and ltp >= entry * 1.25
             sl_hit = entry > 0 and ltp <= entry * 0.85
             if target_hit or sl_hit:
-                closed = dict(pos)
-                closed["exit_price"] = ltp
-                closed["exit_reason"] = "TARGET_HIT" if target_hit else "SL_HIT"
-                closed["status"] = "CLOSED"
+                reason = "TARGET_HIT" if target_hit else "SL_HIT"
+                closed = self._finalize_close(pos, ltp, reason)
                 exits.append(closed)
                 self.closed_trades.append(closed)
             else:
@@ -91,12 +101,7 @@ class PaperTradingEngine:
             opt_label = pos.get("option") or pos.get("option_label") or ""
             entry = float(pos.get("entry_price") or 0.0)
             exit_px = float(ltp_by_option.get(opt_label) or pos.get("ltp") or entry)
-            qty = int(pos.get("qty") or 1)
-            closed = dict(pos)
-            closed["exit_price"] = exit_px
-            closed["pnl"] = round((exit_px - entry) * qty, 2)
-            closed["exit_reason"] = reason
-            closed["status"] = "CLOSED"
+            closed = self._finalize_close(pos, exit_px, reason)
             squared.append(closed)
             self.closed_trades.append(closed)
 
