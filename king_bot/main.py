@@ -84,7 +84,7 @@ class KingBot:
         ][:6]
         if not titles:
             return
-        lines = [f"Date: {now.strftime('%Y-%m-%d')} | {now.strftime('%I:%M:%S %p')} IST"]
+        lines = [f"Date: {now.strftime('%Y-%m-%d')} | {now.strftime('%H:%M:%S')} IST"]
         lines.extend(f"{i + 1}. {t}" for i, t in enumerate(titles))
         self.telegram_bot.send_png("KING BOT NEWS BRIEF", lines, badge="NEWS", accent=(250, 204, 21))
 
@@ -94,7 +94,7 @@ class KingBot:
             return
         self._last_zero_ltp_alert_ts = now_ts
         lines = [
-            f"IST Time: {now.strftime('%I:%M:%S %p')}",
+            f"IST Time: {now.strftime('%H:%M:%S')}",
             "Severity: RED ALERT",
             "Reason: LTP IS 0 — PROGRAM ERROR (option chain / feed)",
             f"Affected Contracts ({len(affected)}):",
@@ -111,7 +111,7 @@ class KingBot:
             return
         self._last_scan_ping_ts = now_ts
         lines = [
-            f"Time: {now.strftime('%I:%M:%S %p')} IST | Mode: {mode.name}",
+            f"Time: {now.strftime('%H:%M:%S')} IST | Mode: {mode.name}",
             f"Open: {len(self.paper_engine.open_positions)} | Closed: {len(self.paper_engine.closed_trades)}",
         ] + summary_lines[:4]
         self.telegram_bot.send_png("KING BOT SCAN LOG", lines, badge="SCAN", accent=(56, 189, 248))
@@ -152,8 +152,11 @@ class KingBot:
         oi: int,
         volume: int,
     ) -> dict:
+        hms = now.strftime("%H:%M:%S")
         out = dict(trade or {})
-        out.setdefault("ist_time", now.strftime("%I:%M:%S %p"))
+        out.setdefault("ist_time", hms)
+        out.setdefault("entry_time", out.get("ist_time") or hms)
+        out.setdefault("exit_time", "")
         out.setdefault("stock", symbol)
         out.setdefault("symbol", symbol)
         out.setdefault("option", option_label)
@@ -186,7 +189,7 @@ class KingBot:
             watchlist = self.scanner_bot.build_watchlist({})["top_watchlist"]
             self.telegram_bot.send_morning_report(
                 date_str=now.strftime("%Y-%m-%d"),
-                ist_time=now.strftime("%I:%M:%S %p"),
+                ist_time=now.strftime("%H:%M:%S"),
                 global_sentiment=glob["global_sentiment"],
                 watchlist=watchlist,
             )
