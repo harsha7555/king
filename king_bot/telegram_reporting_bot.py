@@ -1,4 +1,5 @@
 import io
+import textwrap
 from typing import Any
 
 import requests
@@ -26,7 +27,7 @@ def _load_font(size: int, bold: bool = False):
 
 
 class TelegramReportingBot:
-    """Sends readable 900x360 PNG cards to valid Telegram targets and drops 403/self IDs."""
+    """Sends readable PNG cards to valid Telegram targets and drops 403/self IDs."""
 
     def __init__(
         self,
@@ -54,17 +55,27 @@ class TelegramReportingBot:
         badge: str = "INFO",
         accent: tuple[int, int, int] = (56, 189, 248),
     ) -> bytes:
-        visible_lines = lines[:7]
-        height = max(260, 110 + len(visible_lines) * 38)
-        height = min(height, 360)
-        img = Image.new("RGB", (900, height), (15, 23, 42))
+        width = 960
+        pad_x = 44
+        line_h = 36
+        wrapped_lines: list[str] = []
+        for raw in lines or []:
+            parts = textwrap.wrap(str(raw), width=68) or [""]
+            wrapped_lines.extend(parts)
+        wrapped_lines = wrapped_lines[:11]
+
+        header_h = 68
+        height = max(220, header_h + 24 + len(wrapped_lines) * line_h + 20)
+        img = Image.new("RGB", (width, height), (15, 23, 42))
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, 900, 68], fill=accent)
-        draw.text((24, 20), f"[{badge}] {title}", fill=(15, 23, 42), font=self._header_font)
-        y = 92
-        for line in visible_lines:
-            draw.text((28, y), str(line)[:76], fill=(226, 232, 240), font=self._body_font)
-            y += 38
+        draw.rectangle([0, 0, width, header_h], fill=accent)
+        draw.text((pad_x, 20), f"[{badge}] {title}", fill=(15, 23, 42), font=self._header_font)
+
+        y = header_h + 22
+        for line in wrapped_lines:
+            draw.text((pad_x, y), line, fill=(226, 232, 240), font=self._body_font)
+            y += line_h
+
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
@@ -140,10 +151,23 @@ class TelegramReportingBot:
         gross_pnl: float = 0.0,
         charges: float = 0.0,
         gst: float = 0.0,
+        trade_lines: list[str] | None = None,
+        closed_count: int = 0,
+        open_count: int = 0,
+        date_str: str = "",
     ) -> None:
-        lines = [
-            f"Trades: {trades}/{max_trades} | W: {winning} | L: {loss}",
-            f"Gross: Rs.{gross_pnl} | Charges: Rs.{charges} (GST Rs.{gst})",
-            f"Net PnL: Rs.{pnl} | Best Strategy: {best_strategy}",
+        summary_lines = [
+            f"Date: {date_str or 'EOD'} | Taken: {trades}/{max_trades} (Cl:{closed_count} Op:{open_count})",
+            f"W: {winning} | L: {loss} | Best: {best_strategy}",
+            f"Gross: Rs.{gross_pnl:.2f} | Charges: Rs.{charges:.2f} (GST Rs.{gst:.2f})",
+            f"FINAL NET P&L: Rs.{pnl:.2f}",
         ]
-        self.send_png("EOD SUMMARY", lines, badge="EOD", accent=(168, 85, 247))
+        all_trades = list(trade_lines or [])
+        if not all_trades:
+            self.send_png("EOD FINAL REPORT", summary_lines, badge="EOD", accent=(168, 85, 247))
+            return
+
+        chunks = [all_trades[i : i + 6] for i in range(0, len(all_trades), 6)]
+        self.send_png("EOD FINAL P&L", summary_lines + chunks[0], badge="EOD", accent=(168, 85, 247))
+        for idx, chunk in enumerate(chunks[1:], start=2):
+            self.send_png(f"EOD TRADES ({idx}/{len(chunks)})", chunk, badge="EOD", accent=(168, 85, 247))
