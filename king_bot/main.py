@@ -2,19 +2,22 @@ import os
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
-
 import pandas as pd
 
 from king_bot.charges_bot import UpstoxChargesBot
 from king_bot.config import KingConfig
 from king_bot.database_analytics_bot import DatabaseAnalyticsBot
+from king_bot.eligibility_gate_bot import EligibilityGateBot
 from king_bot.global_market_bot import GlobalMarketBot
 from king_bot.greeks_analysis_bot import GreeksAnalysisBot
+from king_bot.historical_context_bot import HistoricalContextBot
 from king_bot.ist_timing_controller import ISTTimingController, SessionMode
 from king_bot.news_intelligence_bot import NewsIntelligenceBot
 from king_bot.nse_calendar_bot import NSECalendarBot
+from king_bot.nse_heatmap_bot import NSEHeatMapBot
 from king_bot.option_chain_bot import OptionChainBot
 from king_bot.paper_trading_engine import PaperTradingEngine
+from king_bot.position_sizing_bot import PositionSizingBot
 from king_bot.risk_permission_bot import RiskPermissionBot
 from king_bot.stock_scanner_bot import StockScannerBot
 from king_bot.strategy_engine_bot import StrategyEngineBot
@@ -49,6 +52,9 @@ class KingBot:
             max_symbols=cfg.max_scan_symbols,
         )
         self.calendar_bot = NSECalendarBot()
+        self.heatmap_bot = NSEHeatMapBot()
+        self.history_bot = HistoricalContextBot(self.data_bot)
+        self.eligibility_bot = EligibilityGateBot()
         self.news_bot = NewsIntelligenceBot()
         self.global_bot = GlobalMarketBot()
         self.scanner_bot = StockScannerBot(self.cfg.fo_stocks)
@@ -60,6 +66,7 @@ class KingBot:
         self.strike_bot = StrikeSelectionBot()
         self.risk_bot = RiskPermissionBot(cfg.paper_capital, cfg.max_trades_per_day)
         self.charges_bot = UpstoxChargesBot()
+        self.sizing_bot = PositionSizingBot(cfg.paper_capital)
         self.paper_engine = PaperTradingEngine(cfg.paper_capital, charges_bot=self.charges_bot)
         extra_ids = [
             v.strip()
@@ -67,11 +74,7 @@ class KingBot:
             for v in (os.getenv(k, "") or "").split(",")
             if v.strip()
         ]
-        self.telegram_bot = TelegramReportingBot(
-            cfg.telegram_bot_token,
-            cfg.telegram_chat_id,
-            chat_ids=extra_ids or None,
-        )
+        self.telegram_bot = TelegramReportingBot(cfg.telegram_bot_token, cfg.telegram_chat_id, chat_ids=extra_ids or None)
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
         self._last_zero_ltp_alert_ts = 0.0
         self._last_scan_ping_ts = 0.0
@@ -99,11 +102,7 @@ class KingBot:
             _log(f"Warning: could not write marker {name}: {exc}")
 
     def _send_news_brief(self, now, news_items: list[dict]) -> None:
-        titles = [
-            (n.get("title") or "").strip()[:85]
-            for n in (news_items or [])
-            if (n.get("title") or "").strip()
-        ][:6]
+        titles = [(n.get("title") or "").strip()[:85] for n in (news_items or []) if (n.get("title") or "").strip()][:6]
         if not titles:
             return
         lines = [f"Date: {now.strftime('%Y-%m-%d')} | {now.strftime('%H:%M:%S')} IST"]
@@ -120,22 +119,15 @@ class KingBot:
             "Severity: RED ALERT",
             "Reason: LTP IS 0 — PROGRAM ERROR (option chain / feed)",
             f"Affected Contracts ({len(affected)}):",
-        ]
-        lines.extend(f"• {item}" for item in affected[:5])
+        ] + [f"• {item}" for item in affected[:5]]
         self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines, badge="ALERT", accent=(239, 68, 68))
 
     def _maybe_send_scan_ping(self, now, mode: SessionMode, summary_lines: list[str]) -> None:
         enabled = os.getenv("KING_TELEGRAM_LOG_PING", "0").strip().lower() in ("1", "true", "yes")
-        if not enabled:
+        if not enabled or (time.time() - self._last_scan_ping_ts) < SCAN_PING_INTERVAL_SECONDS:
             return
-        now_ts = time.time()
-        if (now_ts - self._last_scan_ping_ts) < SCAN_PING_INTERVAL_SECONDS:
-            return
-        self._last_scan_ping_ts = now_ts
-        lines = [
-            f"Time: {now.strftime('%H:%M:%S')} IST | Mode: {mode.name}",
-            f"Open: {len(self.paper_engine.open_positions)} | Closed: {len(self.paper_engine.closed_trades)}",
-        ] + summary_lines[:4]
+        self._last_scan_ping_ts = time.time()
+        lines = [f"Time: {now.strftime('%H:%M:%S')} IST | Mode: {mode.name}"] + summary_lines[:4]
         self.telegram_bot.send_png("KING BOT SCAN LOG", lines, badge="SCAN", accent=(56, 189, 248))
 
     def _fetch_open_position_ltps(self, expiry_date: str) -> dict[str, float]:
@@ -150,73 +142,30 @@ class KingBot:
                 continue
             eff_exp = pos.get("expiry") or self.data_bot.resolve_expiry(inst_key, expiry_date)
             chain_raw = self.data_bot.get_option_chain(inst_key, eff_exp)
-            opt_type = "CE" if opt_label.endswith("CE") else "PE" if opt_label.endswith("PE") else "CE"
-            parsed = self.option_chain_bot.parse_chain(chain_raw, opt_type)
-            for row in parsed or []:
-                row_label = f"{int(row['strike'])} {row['option_type']}"
-                if row_label == opt_label:
-                    ltp_val = float(row.get("ltp") or 0.0)
-                    if ltp_val > 0.0:
-                        ltp_by_option[opt_label] = ltp_val
+            opt_type = "CE" if opt_label.endswith("CE") else "PE"
+            for row in self.option_chain_bot.parse_chain(chain_raw, opt_type) or []:
+                if f"{int(row['strike'])} {row['option_type']}" == opt_label:
+                    val = float(row.get("ltp") or 0.0)
+                    if val > 0.0:
+                        ltp_by_option[opt_label] = val
                     break
         return ltp_by_option
-
-    def _normalize_trade(
-        self,
-        trade: dict,
-        now,
-        symbol: str,
-        option_label: str,
-        strike_type: str,
-        strategy: str,
-        risk: str,
-        expiry: str,
-        oi: int,
-        volume: int,
-    ) -> dict:
-        hms = now.strftime("%H:%M:%S")
-        out = dict(trade or {})
-        out.setdefault("ist_time", hms)
-        out.setdefault("entry_time", out.get("ist_time") or hms)
-        out.setdefault("exit_time", "")
-        out.setdefault("stock", symbol)
-        out.setdefault("symbol", symbol)
-        out.setdefault("option", option_label)
-        out.setdefault("option_label", option_label)
-        out.setdefault("strike", strike_type)
-        out.setdefault("strike_type", strike_type)
-        out.setdefault("strategy", strategy)
-        out.setdefault("risk", risk)
-        out.setdefault("expiry", expiry)
-        out.setdefault("oi", oi)
-        out.setdefault("volume", volume)
-        out.setdefault("status", "OPEN")
-        return out
 
     def run_once(self, expiry_date: str) -> None:
         now = self.timer.now_ist()
         today_str = now.strftime("%Y-%m-%d")
         mode = self.timer.get_session(now)
-        _log(
-            f"Cycle start | mode={mode.name} | expiry={expiry_date} | "
-            f"open={len(self.paper_engine.open_positions)} closed={len(self.paper_engine.closed_trades)}"
-        )
 
         if mode == SessionMode.PRE_MARKET_INTEL:
-            cal = self.calendar_bot.check(now.date())
-            if cal["holiday"]:
+            if self.calendar_bot.check(now.date())["holiday"]:
                 return
             if not self._has_marker_today("morning_report_sent.txt", today_str):
                 news_res = self.news_bot.analyze() or {}
                 glob = self.global_bot.analyze()
                 watchlist = self.scanner_bot.build_watchlist({})["top_watchlist"]
-                self.telegram_bot.send_morning_report(
-                    date_str=today_str,
-                    ist_time=now.strftime("%H:%M:%S"),
-                    global_sentiment=glob["global_sentiment"],
-                    watchlist=watchlist,
-                    capital=self.cfg.paper_capital,
-                )
+                hm = self.heatmap_bot.fetch_nse_movers()
+                hm_note = ", ".join(f"{x['symbol']}{x['pChange']:+.1f}%" for x in (hm.get("gainers") or [])[:3])
+                self.telegram_bot.send_morning_report(today_str, now.strftime("%H:%M:%S"), glob["global_sentiment"], watchlist, capital=self.cfg.paper_capital, heatmap_note=hm_note)
                 self._send_news_brief(now, news_res.get("moneycontrol_news", []))
                 self._write_marker_today("morning_report_sent.txt", today_str)
             return
@@ -226,80 +175,64 @@ class KingBot:
 
         if mode == SessionMode.TRADING_SHUTDOWN:
             eod_ltps = self._fetch_open_position_ltps(expiry_date)
-            squared = self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF")
-            for closed_trade in squared:
+            for closed_trade in self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF"):
                 self.db_bot.record_trade(closed_trade)
                 self.telegram_bot.send_exit_report(closed_trade, capital=self.cfg.paper_capital)
             if self._eod_sent_date != today_str and not self._has_marker_today("eod_report_sent.txt", today_str):
                 s = self.db_bot.daily_summary(today_str)
                 self.telegram_bot.send_eod_report(
-                    trades=s["trades"],
-                    max_trades=self.cfg.max_trades_per_day,
-                    winning=s["winning"],
-                    loss=s["loss"],
-                    pnl=s["pnl"],
-                    best_strategy=s["best_strategy"],
-                    gross_pnl=s["gross_pnl"],
-                    charges=s["charges"],
-                    gst=s["gst"],
-                    trade_lines=s["trade_lines"],
-                    closed_count=s["closed_count"],
-                    open_count=s["open_count"],
-                    date_str=today_str,
-                    capital=self.cfg.paper_capital,
+                    trades=s["trades"], max_trades=self.cfg.max_trades_per_day, winning=s["winning"], loss=s["loss"],
+                    pnl=s["pnl"], best_strategy=s["best_strategy"], gross_pnl=s["gross_pnl"], charges=s["charges"],
+                    gst=s["gst"], trade_lines=s["trade_lines"], closed_count=s["closed_count"], open_count=s["open_count"],
+                    date_str=today_str, capital=self.cfg.paper_capital,
                 )
                 self._eod_sent_date = today_str
                 self._write_marker_today("eod_report_sent.txt", today_str)
             return
 
         open_ltps = self._fetch_open_position_ltps(expiry_date)
-        exits = self.paper_engine.evaluate_exits(open_ltps)
-        for closed_trade in exits:
+        for closed_trade in self.paper_engine.evaluate_exits(open_ltps):
             self.db_bot.record_trade(closed_trade)
             self.telegram_bot.send_exit_report(closed_trade, capital=self.cfg.paper_capital)
 
         if now.hour == 12 and 30 <= now.minute <= 35 and not self._has_marker_today("midday_pnl_sent.txt", today_str):
             s = self.db_bot.daily_summary(today_str)
-            self.telegram_bot.send_pnl_snapshot(
-                label="12:30 IST",
-                date_str=today_str,
-                ist_time=now.strftime("%H:%M:%S"),
-                open_count=s["open_count"],
-                closed_count=s["closed_count"],
-                gross_pnl=s["gross_pnl"],
-                charges=s["charges"],
-                gst=s["gst"],
-                net_pnl=s["pnl"],
-                capital=self.cfg.paper_capital,
-                used_capital=s["used_capital"],
-            )
+            self.telegram_bot.send_pnl_snapshot("12:30 IST", today_str, now.strftime("%H:%M:%S"), s["open_count"], s["closed_count"], s["gross_pnl"], s["charges"], s["gst"], s["pnl"], capital=self.cfg.paper_capital, used_capital=s["used_capital"])
             self._write_marker_today("midday_pnl_sent.txt", today_str)
 
         trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
         perm = self.risk_bot.check(mode, trades_today, self.cfg.allowed_instrument_type)
-        if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED"):
-            return
-        if not self.cfg.upstox_access_token:
+        if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED") or not self.cfg.upstox_access_token:
             return
 
         active = self.timer.active_strategies(mode)
         news_items = (self.news_bot.analyze() or {}).get("moneycontrol_news", [])
         headlines = [n["title"] for n in news_items if n.get("title")]
         ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
+        ranked_stocks, heatmap_pct = self.heatmap_bot.rank_symbols(self.cfg.fo_stocks, ltp_map=ltp_map, top_n=min(15, len(self.cfg.fo_stocks)))
         zero_ltp_contracts: list[str] = []
         scan_notes: list[str] = []
 
-        for symbol, inst_key in self.cfg.fo_stocks.items():
+        for symbol, inst_key in ranked_stocks:
             raw_candles = self.data_bot.get_intraday_candles(inst_key)
             ta_out = self.ta_bot.compute(raw_candles)
             df = ta_out if isinstance(ta_out, pd.DataFrame) else pd.DataFrame(ta_out or [])
+            hist_ctx = self.history_bot.get_context(symbol, inst_key, fallback_df=df)
+            if df.empty and not hist_ctx["seed_df"].empty:
+                df = self.ta_bot.compute(hist_ctx["seed_df"].to_dict("records"))
+                df = df if isinstance(df, pd.DataFrame) else pd.DataFrame(df or [])
             if df.empty:
                 scan_notes.append(f"{symbol}: NO_CANDLES")
                 continue
 
-            signal = self.sudden_bot.detect(symbol, df, headlines) or self.strategy_bot.evaluate(symbol, df, active)
+            event_sig = self.sudden_bot.detect(symbol, df, headlines)
+            signal = event_sig or self.strategy_bot.evaluate(symbol, df, active)
             if not signal or signal["option_type"] not in self.cfg.allowed_option_types:
                 scan_notes.append(f"{symbol}: NO_SIGNAL")
+                continue
+
+            if not self.heatmap_bot.bias_aligned(symbol, signal["option_type"], heatmap_pct, is_event_signal=bool(event_sig)):
+                scan_notes.append(f"{symbol}: HM_BIAS_SKIP")
                 continue
 
             eff_expiry = self.data_bot.resolve_expiry(inst_key, expiry_date)
@@ -307,64 +240,53 @@ class KingBot:
             parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
             quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
             spot = float(quote.get("last_price") or df["close"].iloc[-1])
-            chosen = self.strike_bot.select(
-                parsed,
-                spot,
-                signal["option_type"],
-                preference="Slight ITM",
-                min_ltp=self.cfg.min_ltp,
-                min_volume=self.cfg.min_volume,
-                min_oi=self.cfg.min_oi,
-            )
+            chosen = self.strike_bot.select(parsed, spot, signal["option_type"], preference="Slight ITM", min_ltp=self.cfg.min_ltp, min_volume=self.cfg.min_volume, min_oi=self.cfg.min_oi)
             if not chosen:
                 scan_notes.append(f"{symbol}: NO_STRIKE")
                 continue
 
-            try:
-                entry_price = float(chosen.get("ltp") or 0.0)
-            except (TypeError, ValueError):
-                entry_price = 0.0
-
-            oi_val = int(chosen.get("oi") or 0)
-            vol_val = int(chosen.get("volume") or 0)
-            row_exp = chosen.get("expiry") or eff_expiry
+            entry_price = float(chosen.get("ltp") or 0.0)
             option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
             if entry_price <= 0.0:
-                zero_ltp_contracts.append(f"{symbol} {option_label} exp={row_exp}")
+                zero_ltp_contracts.append(f"{symbol} {option_label}")
+                continue
+
+            eligible, gate_note = self.eligibility_bot.evaluate(
+                symbol=symbol, option_type=signal["option_type"], spot=spot, heatmap_pct=heatmap_pct,
+                hist_ctx=hist_ctx, headlines=headlines, chosen_strike=chosen,
+                min_oi=self.cfg.min_oi, min_volume=self.cfg.min_volume, is_event_signal=bool(event_sig),
+            )
+            if not eligible:
+                scan_notes.append(f"{symbol}: {gate_note}")
+                continue
+
+            lot_size = int(chosen.get("lot_size") or chosen.get("qty") or 1)
+            sizing = self.sizing_bot.size_trade(entry_price, lot_size, self.paper_engine.open_positions, self.charges_bot)
+            if not sizing.get("allowed"):
+                scan_notes.append(f"{symbol}: {sizing.get('reason')}")
                 continue
 
             _greeks = self.greeks_bot.evaluate(chosen)
             raw_trade = self.paper_engine.open_paper_trade(
-                symbol=symbol,
-                option_label=option_label,
-                strike_type="Slight ITM",
-                strategy=signal["strategy"],
-                risk=perm["risk"],
-                entry_price=entry_price,
-                qty=1,
-                expiry=row_exp,
-                oi=oi_val,
-                volume=vol_val,
+                symbol=symbol, option_label=option_label, strike_type="Slight ITM", strategy=signal["strategy"],
+                risk=perm["risk"], entry_price=entry_price, qty=sizing["qty"], expiry=chosen.get("expiry") or eff_expiry,
+                oi=int(chosen.get("oi") or 0), volume=int(chosen.get("volume") or 0),
             )
-            trade = self._normalize_trade(
-                raw_trade,
-                now=now,
-                symbol=symbol,
-                option_label=option_label,
-                strike_type="Slight ITM",
-                strategy=signal["strategy"],
-                risk=perm["risk"],
-                expiry=row_exp,
-                oi=oi_val,
-                volume=vol_val,
-            )
-            used_cap = sum(float(p.get("entry_price") or 0.0) * int(p.get("qty") or 1) for p in self.paper_engine.open_positions)
+            trade = dict(raw_trade or {})
+            hms = now.strftime("%H:%M:%S")
+            trade.setdefault("ist_time", hms)
+            trade.setdefault("entry_time", hms)
+            trade.setdefault("stock", symbol)
+            trade.setdefault("option", option_label)
+            trade.setdefault("strategy", signal["strategy"])
+            trade.setdefault("expiry", chosen.get("expiry") or eff_expiry)
+            trade["qty"] = sizing["qty"]
+            trade["used_capital"] = sizing["used_capital"]
+            trade["gate_note"] = gate_note
+            trade.setdefault("status", "OPEN")
+
             self.db_bot.record_trade(trade)
-            self.telegram_bot.send_trade_report(
-                trade,
-                capital=self.cfg.paper_capital,
-                capital_left=self.cfg.paper_capital - used_cap,
-            )
+            self.telegram_bot.send_trade_report(trade, capital=self.cfg.paper_capital, capital_left=sizing["capital_left"])
 
         if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
@@ -374,8 +296,7 @@ class KingBot:
         while True:
             now = datetime.now(IST)
             today_str = now.strftime("%Y-%m-%d")
-            cal = self.calendar_bot.check(now.date())
-            if cal.get("holiday"):
+            if self.calendar_bot.check(now.date()).get("holiday"):
                 return
             mode = self.timer.get_session(now)
             if mode == SessionMode.TRADING_SHUTDOWN and now.hour >= 15 and now.minute >= 30:
@@ -392,9 +313,7 @@ class KingBot:
 if __name__ == "__main__":
     cfg = KingConfig()
     bot = KingBot(cfg)
-    continuous = os.getenv("KING_CONTINUOUS", "1").strip().lower() in ("1", "true", "yes")
-    interval_sec = int(os.getenv("KING_LOOP_SECONDS", "60"))
-    if continuous:
-        bot.run_until_eod(expiry_date=cfg.expiry_date, interval_seconds=interval_sec)
+    if os.getenv("KING_CONTINUOUS", "1").strip().lower() in ("1", "true", "yes"):
+        bot.run_until_eod(expiry_date=cfg.expiry_date, interval_seconds=int(os.getenv("KING_LOOP_SECONDS", "60")))
     else:
         bot.run_once(expiry_date=cfg.expiry_date)
