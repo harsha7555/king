@@ -6,10 +6,6 @@ on:
     - cron: "45 3 * * 1-5"   # 09:15 IST (market open)
   workflow_dispatch:
     inputs:
-      expiry_date:
-        description: "Option expiry date (YYYY-MM-DD, optional)"
-        required: false
-        default: ""
       loop_seconds:
         description: "Polling interval in seconds"
         required: false
@@ -68,7 +64,6 @@ jobs:
           KING_CONTINUOUS: ${{ github.event.inputs.continuous || 'true' }}
           KING_LOOP_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}
           KING_TELEGRAM_LOG_PING: ${{ github.event.inputs.telegram_log_ping || '0' }}
-          KING_EXPIRY_DATE: ${{ github.event.inputs.expiry_date || '' }}
         run: |
           python -m king_bot.main
 
