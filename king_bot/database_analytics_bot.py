@@ -7,7 +7,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class DatabaseAnalyticsBot:
-    """SQLite trade ledger with automatic schema migration for expiry, OI, and volume."""
+    """SQLite trade ledger persisting Upstox brokerage, STT, exchange fees, GST, and net PnL."""
 
     def __init__(self, db_path: str = "king_bot.db"):
         self.db_path = db_path
@@ -37,6 +37,15 @@ class DatabaseAnalyticsBot:
                     entry_price REAL DEFAULT 0.0,
                     exit_price REAL DEFAULT 0.0,
                     qty INTEGER DEFAULT 1,
+                    gross_pnl REAL DEFAULT 0.0,
+                    brokerage REAL DEFAULT 0.0,
+                    stt REAL DEFAULT 0.0,
+                    exchange_txn REAL DEFAULT 0.0,
+                    sebi REAL DEFAULT 0.0,
+                    ipft REAL DEFAULT 0.0,
+                    stamp_duty REAL DEFAULT 0.0,
+                    gst REAL DEFAULT 0.0,
+                    charges REAL DEFAULT 0.0,
                     pnl REAL DEFAULT 0.0,
                     status TEXT DEFAULT 'OPEN',
                     exit_reason TEXT DEFAULT ''
@@ -50,6 +59,15 @@ class DatabaseAnalyticsBot:
                 "expiry": "ALTER TABLE trades ADD COLUMN expiry TEXT DEFAULT ''",
                 "oi": "ALTER TABLE trades ADD COLUMN oi INTEGER DEFAULT 0",
                 "volume": "ALTER TABLE trades ADD COLUMN volume INTEGER DEFAULT 0",
+                "gross_pnl": "ALTER TABLE trades ADD COLUMN gross_pnl REAL DEFAULT 0.0",
+                "brokerage": "ALTER TABLE trades ADD COLUMN brokerage REAL DEFAULT 0.0",
+                "stt": "ALTER TABLE trades ADD COLUMN stt REAL DEFAULT 0.0",
+                "exchange_txn": "ALTER TABLE trades ADD COLUMN exchange_txn REAL DEFAULT 0.0",
+                "sebi": "ALTER TABLE trades ADD COLUMN sebi REAL DEFAULT 0.0",
+                "ipft": "ALTER TABLE trades ADD COLUMN ipft REAL DEFAULT 0.0",
+                "stamp_duty": "ALTER TABLE trades ADD COLUMN stamp_duty REAL DEFAULT 0.0",
+                "gst": "ALTER TABLE trades ADD COLUMN gst REAL DEFAULT 0.0",
+                "charges": "ALTER TABLE trades ADD COLUMN charges REAL DEFAULT 0.0",
                 "exit_reason": "ALTER TABLE trades ADD COLUMN exit_reason TEXT DEFAULT ''",
             }
             for col, ddl in migrations.items():
@@ -67,13 +85,24 @@ class DatabaseAnalyticsBot:
                 """
                 INSERT INTO trades (
                     id, date, ist_time, stock, option_label, strike_type, strategy,
-                    risk, expiry, oi, volume, entry_price, exit_price, qty, pnl, status, exit_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    risk, expiry, oi, volume, entry_price, exit_price, qty,
+                    gross_pnl, brokerage, stt, exchange_txn, sebi, ipft, stamp_duty, gst, charges,
+                    pnl, status, exit_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     expiry=excluded.expiry,
                     oi=excluded.oi,
                     volume=excluded.volume,
                     exit_price=excluded.exit_price,
+                    gross_pnl=excluded.gross_pnl,
+                    brokerage=excluded.brokerage,
+                    stt=excluded.stt,
+                    exchange_txn=excluded.exchange_txn,
+                    sebi=excluded.sebi,
+                    ipft=excluded.ipft,
+                    stamp_duty=excluded.stamp_duty,
+                    gst=excluded.gst,
+                    charges=excluded.charges,
                     pnl=excluded.pnl,
                     status=excluded.status,
                     exit_reason=excluded.exit_reason
@@ -93,6 +122,15 @@ class DatabaseAnalyticsBot:
                     float(trade.get("entry_price") or 0.0),
                     float(trade.get("exit_price") or 0.0),
                     int(trade.get("qty") or 1),
+                    float(trade.get("gross_pnl") or 0.0),
+                    float(trade.get("brokerage") or 0.0),
+                    float(trade.get("stt") or 0.0),
+                    float(trade.get("exchange_txn") or 0.0),
+                    float(trade.get("sebi") or 0.0),
+                    float(trade.get("ipft") or 0.0),
+                    float(trade.get("stamp_duty") or 0.0),
+                    float(trade.get("gst") or 0.0),
+                    float(trade.get("charges") or 0.0),
                     float(trade.get("pnl") or 0.0),
                     str(trade.get("status") or "OPEN"),
                     str(trade.get("exit_reason") or ""),
@@ -103,13 +141,16 @@ class DatabaseAnalyticsBot:
         target_date = date_str or datetime.now(IST).strftime("%Y-%m-%d")
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT strategy, pnl, status FROM trades WHERE date = ?",
+                "SELECT strategy, gross_pnl, charges, gst, pnl, status FROM trades WHERE date = ?",
                 (target_date,),
             ).fetchall()
 
         closed = [r for r in rows if r["status"] == "CLOSED"]
         winning = sum(1 for r in closed if float(r["pnl"] or 0.0) > 0)
         loss = sum(1 for r in closed if float(r["pnl"] or 0.0) < 0)
+        gross_pnl = round(sum(float(r["gross_pnl"] or 0.0) for r in closed), 2)
+        total_charges = round(sum(float(r["charges"] or 0.0) for r in closed), 2)
+        total_gst = round(sum(float(r["gst"] or 0.0) for r in closed), 2)
         total_pnl = round(sum(float(r["pnl"] or 0.0) for r in closed), 2)
 
         by_strat: dict[str, float] = {}
@@ -122,6 +163,9 @@ class DatabaseAnalyticsBot:
             "trades": len(rows),
             "winning": winning,
             "loss": loss,
+            "gross_pnl": gross_pnl,
+            "charges": total_charges,
+            "gst": total_gst,
             "pnl": total_pnl,
             "best_strategy": best_strategy,
         }
