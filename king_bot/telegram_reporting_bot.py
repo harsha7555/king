@@ -108,18 +108,22 @@ class TelegramReportingBot:
         self.send_png("MORNING BRIEF", lines, badge="OPEN", accent=(34, 197, 94))
 
     def send_trade_report(self, trade: dict[str, Any]) -> None:
+        entry_time = trade.get("entry_time") or trade.get("ist_time") or "n/a"
         lines = [
             f"Stock: {trade.get('stock', '')} | Option: {trade.get('option', '')}",
-            f"Expiry: {trade.get('expiry', 'n/a')} | Entry: Rs.{trade.get('entry_price', 0)}",
-            f"OI: {trade.get('oi', 0)} | Vol: {trade.get('volume', 0)}",
+            f"Taken Time: {entry_time} IST | Expiry: {trade.get('expiry', 'n/a')}",
+            f"Entry: Rs.{trade.get('entry_price', 0)} | OI: {trade.get('oi', 0)} | Vol: {trade.get('volume', 0)}",
             f"Strategy: {trade.get('strategy', '')} | Risk: {trade.get('risk', '')}",
         ]
         self.send_png("PAPER TRADE OPENED", lines, badge="ENTRY", accent=(56, 189, 248))
 
     def send_exit_report(self, trade: dict[str, Any]) -> None:
+        entry_time = trade.get("entry_time") or trade.get("ist_time") or "n/a"
+        exit_time = trade.get("exit_time") or "n/a"
         lines = [
             f"Stock: {trade.get('stock', '')} | Option: {trade.get('option', '')}",
-            f"Expiry: {trade.get('expiry', 'n/a')} | Exit: Rs.{trade.get('exit_price', 0)}",
+            f"Taken: {entry_time} IST | Exit: {exit_time} IST",
+            f"Expiry: {trade.get('expiry', 'n/a')} | Exit Px: Rs.{trade.get('exit_price', 0)}",
             f"Gross: Rs.{trade.get('gross_pnl', 0)} | Charges: Rs.{trade.get('charges', 0)} (GST Rs.{trade.get('gst', 0)})",
             f"Net PnL: Rs.{trade.get('pnl', 0)} | Reason: {trade.get('exit_reason', '')}",
         ]
