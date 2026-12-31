@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from datetime import datetime
 from typing import Any
@@ -7,8 +8,11 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class DatabaseAnalyticsBot:
-    def __init__(self, db_path: str = "king_bot.db"):
+    def __init__(self, db_path: str = "data/king_bot.db"):
         self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -91,7 +95,7 @@ class DatabaseAnalyticsBot:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     exit_time=CASE WHEN excluded.exit_time != '' THEN excluded.exit_time ELSE trades.exit_time END,
-                    expiry=excluded.expiry,
+                    expiry=CASE WHEN excluded.expiry != '' THEN excluded.expiry ELSE trades.expiry END,
                     oi=excluded.oi,
                     volume=excluded.volume,
                     exit_price=excluded.exit_price,
@@ -106,7 +110,7 @@ class DatabaseAnalyticsBot:
                     charges=excluded.charges,
                     pnl=excluded.pnl,
                     status=excluded.status,
-                    exit_reason=excluded.exit_reason
+                    exit_reason=CASE WHEN excluded.exit_reason != '' THEN excluded.exit_reason ELSE trades.exit_reason END
                 """,
                 (
                     trade_id,
