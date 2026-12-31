@@ -25,18 +25,25 @@ class KingConfig:
     max_trades_per_day: int = field(
         default_factory=lambda: int(os.getenv("KING_MAX_TRADES_PER_DAY", "10"))
     )
+    # "CORE5" | "NIFTY50" | "ALL_FO"
+    universe_mode: str = field(
+        default_factory=lambda: (os.getenv("KING_UNIVERSE_MODE") or "NIFTY50").strip().upper()
+    )
+    max_scan_symbols: int = field(
+        default_factory=lambda: int(os.getenv("KING_MAX_SCAN_SYMBOLS", "25"))
+    )
     allowed_instrument_type: str = field(
         default_factory=lambda: (os.getenv("KING_ALLOWED_INSTRUMENT", "OPTSTK")).strip()
     )
     allowed_option_types: tuple[str, ...] = ("CE", "PE")
     min_ltp: float = field(
-        default_factory=lambda: float(os.getenv("KING_MIN_LTP", "0.05"))
+        default_factory=lambda: float(os.getenv("KING_MIN_LTP", "0.50"))
     )
     min_volume: int = field(
-        default_factory=lambda: int(os.getenv("KING_MIN_VOLUME", "0"))
+        default_factory=lambda: int(os.getenv("KING_MIN_VOLUME", "500"))
     )
     min_oi: int = field(
-        default_factory=lambda: int(os.getenv("KING_MIN_OI", "0"))
+        default_factory=lambda: int(os.getenv("KING_MIN_OI", "10000"))
     )
     fo_stocks: dict[str, str] = field(
         default_factory=lambda: {
@@ -46,4 +53,14 @@ class KingConfig:
             "INFY": "NSE_EQ|INE009A01021",
             "TCS": "NSE_EQ|INE467B01029",
         }
+    )
+    nifty50_symbols: tuple[str, ...] = (
+        "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS",
+        "BHARTIARTL", "SBIN", "LT", "ITC", "KOTAKBANK",
+        "AXISBANK", "HINDUNILVR", "BAJFINANCE", "MARUTI", "SUNPHARMA",
+        "TITAN", "HCLTECH", "NTPC", "ONGC", "M&M",
+        "ASIANPAINT", "ADANIPORTS", "ADANIENT", "ULTRACEMCO", "POWERGRID",
+        "TATASTEEL", "JSWSTEEL", "COALINDIA", "GRASIM", "BAJAJFINSV",
+        "BAJAJ-AUTO", "EICHERMOT", "DRREDDY", "CIPLA", "APOLLOHOSP",
+        "DIVISLAB", "TECHM", "WIPRO", "BPCL", "HEROMOTOCO",
     )
