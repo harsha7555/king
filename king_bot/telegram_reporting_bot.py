@@ -146,7 +146,9 @@ class TelegramReportingBot:
         if trade_id and not allow_duplicate and trade_id in self._sent_entry_ids:
             return
         entry_time = trade.get("entry_time") or trade.get("ist_time") or "n/a"
-        used = float(trade.get("used_capital") or (float(trade.get("entry_price") or 0.0) * int(trade.get("qty") or 1)))
+        used = float(
+            trade.get("used_capital") or (float(trade.get("entry_price") or 0.0) * int(trade.get("qty") or 1))
+        )
         left = capital - used if capital_left is None else capital_left
         lines = [
             f"Stock: {trade.get('stock', '')} | Option: {trade.get('option', '')} | Qty: {trade.get('qty', 1)}",
@@ -169,7 +171,9 @@ class TelegramReportingBot:
             return
         entry_time = trade.get("entry_time") or trade.get("ist_time") or "n/a"
         exit_time = trade.get("exit_time") or "n/a"
-        used = float(trade.get("used_capital") or (float(trade.get("entry_price") or 0.0) * int(trade.get("qty") or 1)))
+        used = float(
+            trade.get("used_capital") or (float(trade.get("entry_price") or 0.0) * int(trade.get("qty") or 1))
+        )
         lines = [
             f"Stock: {trade.get('stock', '')} | Option: {trade.get('option', '')}",
             f"Taken: {entry_time} IST | Exit: {exit_time} IST",
