@@ -68,13 +68,19 @@ class KingBot:
         self.charges_bot = UpstoxChargesBot()
         self.sizing_bot = PositionSizingBot(cfg.paper_capital)
         self.paper_engine = PaperTradingEngine(cfg.paper_capital, charges_bot=self.charges_bot)
-        extra_ids = [
-            v.strip()
-            for k in ("TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_ID", "TELEGRAM_CHANNEL_ID")
-            for v in (os.getenv(k, "") or "").split(",")
-            if v.strip()
-        ]
-        self.telegram_bot = TelegramReportingBot(cfg.telegram_bot_token, cfg.telegram_chat_id, chat_ids=extra_ids or None)
+
+        extra_ids: list[str] = []
+        for key in ("TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_ID", "TELEGRAM_CHANNEL_ID"):
+            for part in (os.getenv(key, "") or "").split(","):
+                cid = part.strip()
+                if cid and cid not in extra_ids:
+                    extra_ids.append(cid)
+
+        token = (cfg.telegram_bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
+        primary_cid = (cfg.telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_GROUP_ID", "")).strip()
+        self.telegram_bot = TelegramReportingBot(token, primary_cid, chat_ids=extra_ids or None)
+        _log(f"Telegram targets configured: {self.telegram_bot.chat_ids}")
+
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
         self._last_zero_ltp_alert_ts = 0.0
         self._last_scan_ping_ts = 0.0
@@ -165,7 +171,14 @@ class KingBot:
                 watchlist = self.scanner_bot.build_watchlist({})["top_watchlist"]
                 hm = self.heatmap_bot.fetch_nse_movers()
                 hm_note = ", ".join(f"{x['symbol']}{x['pChange']:+.1f}%" for x in (hm.get("gainers") or [])[:3])
-                self.telegram_bot.send_morning_report(today_str, now.strftime("%H:%M:%S"), glob["global_sentiment"], watchlist, capital=self.cfg.paper_capital, heatmap_note=hm_note)
+                self.telegram_bot.send_morning_report(
+                    today_str,
+                    now.strftime("%H:%M:%S"),
+                    glob["global_sentiment"],
+                    watchlist,
+                    capital=self.cfg.paper_capital,
+                    heatmap_note=hm_note,
+                )
                 self._send_news_brief(now, news_res.get("moneycontrol_news", []))
                 self._write_marker_today("morning_report_sent.txt", today_str)
             return
@@ -181,10 +194,20 @@ class KingBot:
             if self._eod_sent_date != today_str and not self._has_marker_today("eod_report_sent.txt", today_str):
                 s = self.db_bot.daily_summary(today_str)
                 self.telegram_bot.send_eod_report(
-                    trades=s["trades"], max_trades=self.cfg.max_trades_per_day, winning=s["winning"], loss=s["loss"],
-                    pnl=s["pnl"], best_strategy=s["best_strategy"], gross_pnl=s["gross_pnl"], charges=s["charges"],
-                    gst=s["gst"], trade_lines=s["trade_lines"], closed_count=s["closed_count"], open_count=s["open_count"],
-                    date_str=today_str, capital=self.cfg.paper_capital,
+                    trades=s["trades"],
+                    max_trades=self.cfg.max_trades_per_day,
+                    winning=s["winning"],
+                    loss=s["loss"],
+                    pnl=s["pnl"],
+                    best_strategy=s["best_strategy"],
+                    gross_pnl=s["gross_pnl"],
+                    charges=s["charges"],
+                    gst=s["gst"],
+                    trade_lines=s["trade_lines"],
+                    closed_count=s["closed_count"],
+                    open_count=s["open_count"],
+                    date_str=today_str,
+                    capital=self.cfg.paper_capital,
                 )
                 self._eod_sent_date = today_str
                 self._write_marker_today("eod_report_sent.txt", today_str)
@@ -197,7 +220,19 @@ class KingBot:
 
         if now.hour == 12 and 30 <= now.minute <= 35 and not self._has_marker_today("midday_pnl_sent.txt", today_str):
             s = self.db_bot.daily_summary(today_str)
-            self.telegram_bot.send_pnl_snapshot("12:30 IST", today_str, now.strftime("%H:%M:%S"), s["open_count"], s["closed_count"], s["gross_pnl"], s["charges"], s["gst"], s["pnl"], capital=self.cfg.paper_capital, used_capital=s["used_capital"])
+            self.telegram_bot.send_pnl_snapshot(
+                "12:30 IST",
+                today_str,
+                now.strftime("%H:%M:%S"),
+                s["open_count"],
+                s["closed_count"],
+                s["gross_pnl"],
+                s["charges"],
+                s["gst"],
+                s["pnl"],
+                capital=self.cfg.paper_capital,
+                used_capital=s["used_capital"],
+            )
             self._write_marker_today("midday_pnl_sent.txt", today_str)
 
         trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
@@ -209,7 +244,11 @@ class KingBot:
         news_items = (self.news_bot.analyze() or {}).get("moneycontrol_news", [])
         headlines = [n["title"] for n in news_items if n.get("title")]
         ltp_map = self.data_bot.get_ltp_quotes(list(self.cfg.fo_stocks.values()))
-        ranked_stocks, heatmap_pct = self.heatmap_bot.rank_symbols(self.cfg.fo_stocks, ltp_map=ltp_map, top_n=min(15, len(self.cfg.fo_stocks)))
+        ranked_stocks, heatmap_pct = self.heatmap_bot.rank_symbols(
+            self.cfg.fo_stocks,
+            ltp_map=ltp_map,
+            top_n=min(15, len(self.cfg.fo_stocks)),
+        )
         zero_ltp_contracts: list[str] = []
         scan_notes: list[str] = []
 
@@ -240,7 +279,15 @@ class KingBot:
             parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
             quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
             spot = float(quote.get("last_price") or df["close"].iloc[-1])
-            chosen = self.strike_bot.select(parsed, spot, signal["option_type"], preference="Slight ITM", min_ltp=self.cfg.min_ltp, min_volume=self.cfg.min_volume, min_oi=self.cfg.min_oi)
+            chosen = self.strike_bot.select(
+                parsed,
+                spot,
+                signal["option_type"],
+                preference="Slight ITM",
+                min_ltp=self.cfg.min_ltp,
+                min_volume=self.cfg.min_volume,
+                min_oi=self.cfg.min_oi,
+            )
             if not chosen:
                 scan_notes.append(f"{symbol}: NO_STRIKE")
                 continue
@@ -252,9 +299,16 @@ class KingBot:
                 continue
 
             eligible, gate_note = self.eligibility_bot.evaluate(
-                symbol=symbol, option_type=signal["option_type"], spot=spot, heatmap_pct=heatmap_pct,
-                hist_ctx=hist_ctx, headlines=headlines, chosen_strike=chosen,
-                min_oi=self.cfg.min_oi, min_volume=self.cfg.min_volume, is_event_signal=bool(event_sig),
+                symbol=symbol,
+                option_type=signal["option_type"],
+                spot=spot,
+                heatmap_pct=heatmap_pct,
+                hist_ctx=hist_ctx,
+                headlines=headlines,
+                chosen_strike=chosen,
+                min_oi=self.cfg.min_oi,
+                min_volume=self.cfg.min_volume,
+                is_event_signal=bool(event_sig),
             )
             if not eligible:
                 scan_notes.append(f"{symbol}: {gate_note}")
@@ -268,12 +322,20 @@ class KingBot:
 
             _greeks = self.greeks_bot.evaluate(chosen)
             raw_trade = self.paper_engine.open_paper_trade(
-                symbol=symbol, option_label=option_label, strike_type="Slight ITM", strategy=signal["strategy"],
-                risk=perm["risk"], entry_price=entry_price, qty=sizing["qty"], expiry=chosen.get("expiry") or eff_expiry,
-                oi=int(chosen.get("oi") or 0), volume=int(chosen.get("volume") or 0),
+                symbol=symbol,
+                option_label=option_label,
+                strike_type="Slight ITM",
+                strategy=signal["strategy"],
+                risk=perm["risk"],
+                entry_price=entry_price,
+                qty=sizing["qty"],
+                expiry=chosen.get("expiry") or eff_expiry,
+                oi=int(chosen.get("oi") or 0),
+                volume=int(chosen.get("volume") or 0),
             )
             trade = dict(raw_trade or {})
             hms = now.strftime("%H:%M:%S")
+            trade.setdefault("id", f"{symbol}-{option_label}-{today_str}-{hms}")
             trade.setdefault("ist_time", hms)
             trade.setdefault("entry_time", hms)
             trade.setdefault("stock", symbol)
@@ -299,7 +361,8 @@ class KingBot:
             if self.calendar_bot.check(now.date()).get("holiday"):
                 return
             mode = self.timer.get_session(now)
-            if mode == SessionMode.TRADING_SHUTDOWN and now.hour >= 15 and now.minute >= 30:
+            minutes_ist = now.hour * 60 + now.minute
+            if mode == SessionMode.TRADING_SHUTDOWN and minutes_ist >= (15 * 60 + 30):
                 if self._eod_sent_date != today_str and not self._has_marker_today("eod_report_sent.txt", today_str):
                     self.run_once(expiry_date=expiry_date)
                 return
