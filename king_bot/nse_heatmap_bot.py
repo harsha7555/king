@@ -76,8 +76,13 @@ class NSEHeatMapBot:
                 q = ltp_map.get(inst_key) or {}
                 ltp = float(q.get("last_price") or 0.0)
                 prev = float(q.get("prev_close") or q.get("cp") or 0.0)
+                net_change = q.get("net_change")
                 if ltp > 0.0 and prev > 0.0:
                     pct_map[sym] = round(((ltp - prev) / prev) * 100.0, 2)
+                elif net_change is not None and ltp > 0.0:
+                    base = ltp - float(net_change or 0.0)
+                    if base > 0.0:
+                        pct_map[sym] = round((float(net_change) / base) * 100.0, 2)
 
         if not pct_map:
             return list(fo_stocks.items())[:top_n], {}
@@ -89,7 +94,13 @@ class NSEHeatMapBot:
         )[:top_n]
         return [(s, fo_stocks[s]) for s in ranked_syms], pct_map
 
-    def bias_aligned(self, symbol: str, option_type: str, pct_map: dict[str, float], is_event_signal: bool = False) -> bool:
+    def bias_aligned(
+        self,
+        symbol: str,
+        option_type: str,
+        pct_map: dict[str, float],
+        is_event_signal: bool = False,
+    ) -> bool:
         if is_event_signal or symbol not in pct_map:
             return True
         pct = float(pct_map.get(symbol) or 0.0)
