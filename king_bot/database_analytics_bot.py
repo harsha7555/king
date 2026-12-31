@@ -7,7 +7,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class DatabaseAnalyticsBot:
-    """SQLite trade ledger persisting Upstox brokerage, STT, exchange fees, GST, and net PnL."""
+    """SQLite trade ledger persisting entry/exit HH:MM:SS, Upstox charges, GST, and net PnL."""
 
     def __init__(self, db_path: str = "king_bot.db"):
         self.db_path = db_path
@@ -26,6 +26,7 @@ class DatabaseAnalyticsBot:
                     id TEXT PRIMARY KEY,
                     date TEXT,
                     ist_time TEXT,
+                    exit_time TEXT DEFAULT '',
                     stock TEXT,
                     option_label TEXT,
                     strike_type TEXT,
@@ -56,6 +57,7 @@ class DatabaseAnalyticsBot:
                 row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()
             }
             migrations = {
+                "exit_time": "ALTER TABLE trades ADD COLUMN exit_time TEXT DEFAULT ''",
                 "expiry": "ALTER TABLE trades ADD COLUMN expiry TEXT DEFAULT ''",
                 "oi": "ALTER TABLE trades ADD COLUMN oi INTEGER DEFAULT 0",
                 "volume": "ALTER TABLE trades ADD COLUMN volume INTEGER DEFAULT 0",
@@ -80,16 +82,19 @@ class DatabaseAnalyticsBot:
             trade.get("id")
             or f"{trade.get('stock', 'UNK')}-{trade.get('option', '')}-{now.strftime('%Y%m%d%H%M%S%f')}"
         )
+        entry_hms = str(trade.get("entry_time") or trade.get("ist_time") or now.strftime("%H:%M:%S"))
+        exit_hms = str(trade.get("exit_time") or "")
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO trades (
-                    id, date, ist_time, stock, option_label, strike_type, strategy,
+                    id, date, ist_time, exit_time, stock, option_label, strike_type, strategy,
                     risk, expiry, oi, volume, entry_price, exit_price, qty,
                     gross_pnl, brokerage, stt, exchange_txn, sebi, ipft, stamp_duty, gst, charges,
                     pnl, status, exit_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    exit_time=CASE WHEN excluded.exit_time != '' THEN excluded.exit_time ELSE trades.exit_time END,
                     expiry=excluded.expiry,
                     oi=excluded.oi,
                     volume=excluded.volume,
@@ -110,7 +115,8 @@ class DatabaseAnalyticsBot:
                 (
                     trade_id,
                     str(trade.get("date") or now.strftime("%Y-%m-%d")),
-                    str(trade.get("ist_time") or now.strftime("%I:%M:%S %p")),
+                    entry_hms,
+                    exit_hms,
                     str(trade.get("stock") or trade.get("symbol") or ""),
                     str(trade.get("option") or trade.get("option_label") or ""),
                     str(trade.get("strike_type") or trade.get("strike") or ""),
