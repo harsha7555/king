@@ -7,8 +7,6 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class DatabaseAnalyticsBot:
-    """SQLite trade ledger persisting entry/exit HH:MM:SS, Upstox charges, GST, and net PnL."""
-
     def __init__(self, db_path: str = "king_bot.db"):
         self.db_path = db_path
         self._init_db()
@@ -53,9 +51,7 @@ class DatabaseAnalyticsBot:
                 )
                 """
             )
-            existing_cols = {
-                row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()
-            }
+            existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
             migrations = {
                 "exit_time": "ALTER TABLE trades ADD COLUMN exit_time TEXT DEFAULT ''",
                 "expiry": "ALTER TABLE trades ADD COLUMN expiry TEXT DEFAULT ''",
@@ -149,7 +145,7 @@ class DatabaseAnalyticsBot:
             rows = conn.execute(
                 """
                 SELECT stock, option_label, ist_time, exit_time, strategy,
-                       gross_pnl, charges, gst, pnl, status, exit_reason
+                       entry_price, qty, gross_pnl, charges, gst, pnl, status, exit_reason
                 FROM trades
                 WHERE date = ?
                 ORDER BY ist_time ASC
@@ -165,6 +161,10 @@ class DatabaseAnalyticsBot:
         total_charges = round(sum(float(r["charges"] or 0.0) for r in closed), 2)
         total_gst = round(sum(float(r["gst"] or 0.0) for r in closed), 2)
         total_pnl = round(sum(float(r["pnl"] or 0.0) for r in closed), 2)
+        used_capital = round(
+            sum(float(r["entry_price"] or 0.0) * int(r["qty"] or 1) for r in rows),
+            2,
+        )
 
         by_strat: dict[str, float] = {}
         for r in closed:
@@ -178,9 +178,10 @@ class DatabaseAnalyticsBot:
             opt = r["option_label"] or ""
             t_in = r["ist_time"] or "--:--:--"
             t_out = r["exit_time"] or "OPEN"
+            used = float(r["entry_price"] or 0.0) * int(r["qty"] or 1)
             pnl_val = float(r["pnl"] or 0.0)
             sign = "+" if pnl_val > 0 else ""
-            trade_lines.append(f"{idx}.{sym} {opt} {t_in}->{t_out} {sign}{pnl_val:.2f}")
+            trade_lines.append(f"{idx}.{sym} {opt} {t_in}->{t_out} Used:{used:.2f} {sign}{pnl_val:.2f}")
 
         return {
             "date": target_date,
@@ -189,6 +190,7 @@ class DatabaseAnalyticsBot:
             "closed_count": len(closed),
             "winning": winning,
             "loss": loss,
+            "used_capital": used_capital,
             "gross_pnl": gross_pnl,
             "charges": total_charges,
             "gst": total_gst,
