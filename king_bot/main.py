@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from king_bot.charges_bot import UpstoxChargesBot
 from king_bot.config import KingConfig
 from king_bot.database_analytics_bot import DatabaseAnalyticsBot
 from king_bot.global_market_bot import GlobalMarketBot
@@ -21,6 +22,7 @@ from king_bot.strike_selection_bot import StrikeSelectionBot
 from king_bot.sudden_event_bot import SuddenEventBot
 from king_bot.technical_analysis_bot import TechnicalAnalysisBot
 from king_bot.telegram_reporting_bot import TelegramReportingBot
+from king_bot.universe_loader_bot import UniverseLoaderBot
 from king_bot.upstox_data_bot import UpstoxMarketDataBot
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -39,10 +41,17 @@ class KingBot:
         self.cfg = cfg
         self.timer = ISTTimingController()
         self.data_bot = UpstoxMarketDataBot(cfg.upstox_access_token)
+        self.universe_loader = UniverseLoaderBot(cfg.upstox_access_token)
+        self.cfg.fo_stocks = self.universe_loader.build_universe(
+            base_map=cfg.fo_stocks,
+            extra_symbols=cfg.nifty50_symbols,
+            mode=cfg.universe_mode,
+            max_symbols=cfg.max_scan_symbols,
+        )
         self.calendar_bot = NSECalendarBot()
         self.news_bot = NewsIntelligenceBot()
         self.global_bot = GlobalMarketBot()
-        self.scanner_bot = StockScannerBot(cfg.fo_stocks)
+        self.scanner_bot = StockScannerBot(self.cfg.fo_stocks)
         self.ta_bot = TechnicalAnalysisBot()
         self.strategy_bot = StrategyEngineBot()
         self.sudden_bot = SuddenEventBot()
@@ -50,7 +59,8 @@ class KingBot:
         self.greeks_bot = GreeksAnalysisBot()
         self.strike_bot = StrikeSelectionBot()
         self.risk_bot = RiskPermissionBot(cfg.paper_capital, cfg.max_trades_per_day)
-        self.paper_engine = PaperTradingEngine(cfg.paper_capital)
+        self.charges_bot = UpstoxChargesBot()
+        self.paper_engine = PaperTradingEngine(cfg.paper_capital, charges_bot=self.charges_bot)
         extra_ids = [
             v.strip()
             for k in ("TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_ID", "TELEGRAM_CHANNEL_ID")
@@ -89,8 +99,7 @@ class KingBot:
             "Reason: LTP IS 0 — PROGRAM ERROR (option chain / feed)",
             f"Affected Contracts ({len(affected)}):",
         ]
-        lines.extend(f"• {item}" for item in affected[:6])
-        lines.append("Action: Trades skipped until valid option LTP returns.")
+        lines.extend(f"• {item}" for item in affected[:5])
         self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines, badge="ALERT", accent=(239, 68, 68))
 
     def _maybe_send_scan_ping(self, now, mode: SessionMode, summary_lines: list[str]) -> None:
@@ -104,7 +113,7 @@ class KingBot:
         lines = [
             f"Time: {now.strftime('%I:%M:%S %p')} IST | Mode: {mode.name}",
             f"Open: {len(self.paper_engine.open_positions)} | Closed: {len(self.paper_engine.closed_trades)}",
-        ] + summary_lines[:5]
+        ] + summary_lines[:4]
         self.telegram_bot.send_png("KING BOT SCAN LOG", lines, badge="SCAN", accent=(56, 189, 248))
 
     def _fetch_open_position_ltps(self, expiry_date: str) -> dict[str, float]:
@@ -203,6 +212,9 @@ class KingBot:
                 loss=s["loss"],
                 pnl=s["pnl"],
                 best_strategy=s["best_strategy"],
+                gross_pnl=s["gross_pnl"],
+                charges=s["charges"],
+                gst=s["gst"],
             )
             return
 
