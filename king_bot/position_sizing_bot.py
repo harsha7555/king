@@ -25,9 +25,17 @@ class PositionSizingBot:
         qty = max(1, int(lot_size or 1))
         unit_price = max(0.0, float(entry_price or 0.0))
         if unit_price <= 0.0:
-            return {"allowed": False, "reason": "INVALID_ENTRY_PRICE", "qty": 0, "used_capital": 0.0, "capital_left": self.total_capital}
+            return {
+                "allowed": False,
+                "reason": "INVALID_ENTRY_PRICE",
+                "qty": 0,
+                "used_capital": 0.0,
+                "capital_left": self.total_capital,
+            }
 
-        used_open = sum(float(p.get("entry_price") or 0.0) * int(p.get("qty") or 1) for p in (open_positions or []))
+        used_open = sum(
+            float(p.get("entry_price") or 0.0) * int(p.get("qty") or 1) for p in (open_positions or [])
+        )
         capital_left = max(0.0, self.total_capital - used_open)
         max_for_trade = capital_left * self.max_allocation_pct
 
@@ -46,8 +54,11 @@ class PositionSizingBot:
             }
 
         est_exit_price = unit_price + max(expected_target_points, unit_price * 0.15)
-        est_charges = charges_bot.calculate(unit_price, est_exit_price, qty) if charges_bot else {"total_charges": 47.58}
-        total_fee = float(est_charges.get("total_charges") or 0.0)
+        if charges_bot and hasattr(charges_bot, "calculate"):
+            est_charges = charges_bot.calculate(unit_price, est_exit_price, qty)
+            total_fee = float((est_charges or {}).get("total_charges") or 0.0)
+        else:
+            total_fee = 47.58
         gross_target = max(0.0, (est_exit_price - unit_price) * qty)
 
         if total_fee > 0 and gross_target < total_fee * self.min_target_to_fee_ratio:
