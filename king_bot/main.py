@@ -75,6 +75,36 @@ class KingBot:
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
         self._last_zero_ltp_alert_ts = 0.0
         self._last_scan_ping_ts = 0.0
+        self._eod_sent_date: str | None = None
+
+    def _eod_marker_path(self) -> str:
+        return os.path.join(
+            os.path.dirname(os.path.abspath(self.cfg.db_path)),
+            "eod_report_sent.txt",
+        )
+
+    def _has_sent_eod_today(self, today_str: str) -> bool:
+        if self._eod_sent_date == today_str:
+            return True
+        marker = self._eod_marker_path()
+        if os.path.exists(marker):
+            try:
+                with open(marker, "r", encoding="utf-8") as f:
+                    if f.read().strip() == today_str:
+                        self._eod_sent_date = today_str
+                        return True
+            except OSError:
+                return False
+        return False
+
+    def _mark_eod_sent_today(self, today_str: str) -> None:
+        self._eod_sent_date = today_str
+        marker = self._eod_marker_path()
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(today_str)
+        except OSError as exc:
+            _log(f"Warning: could not write EOD marker: {exc}")
 
     def _send_news_brief(self, now, news_items: list[dict]) -> None:
         titles = [
@@ -173,6 +203,7 @@ class KingBot:
 
     def run_once(self, expiry_date: str) -> None:
         now = self.timer.now_ist()
+        today_str = now.strftime("%Y-%m-%d")
         mode = self.timer.get_session(now)
         _log(
             f"Cycle start | mode={mode.name} | expiry={expiry_date} | "
@@ -188,7 +219,7 @@ class KingBot:
             glob = self.global_bot.analyze()
             watchlist = self.scanner_bot.build_watchlist({})["top_watchlist"]
             self.telegram_bot.send_morning_report(
-                date_str=now.strftime("%Y-%m-%d"),
+                date_str=today_str,
                 ist_time=now.strftime("%H:%M:%S"),
                 global_sentiment=glob["global_sentiment"],
                 watchlist=watchlist,
@@ -207,18 +238,24 @@ class KingBot:
             for closed_trade in squared:
                 self.db_bot.record_trade(closed_trade)
                 self.telegram_bot.send_exit_report(closed_trade)
-            s = self.db_bot.daily_summary()
-            self.telegram_bot.send_eod_report(
-                trades=s["trades"],
-                max_trades=self.cfg.max_trades_per_day,
-                winning=s["winning"],
-                loss=s["loss"],
-                pnl=s["pnl"],
-                best_strategy=s["best_strategy"],
-                gross_pnl=s["gross_pnl"],
-                charges=s["charges"],
-                gst=s["gst"],
-            )
+            if not self._has_sent_eod_today(today_str):
+                s = self.db_bot.daily_summary(today_str)
+                self.telegram_bot.send_eod_report(
+                    trades=s["trades"],
+                    max_trades=self.cfg.max_trades_per_day,
+                    winning=s["winning"],
+                    loss=s["loss"],
+                    pnl=s["pnl"],
+                    best_strategy=s["best_strategy"],
+                    gross_pnl=s["gross_pnl"],
+                    charges=s["charges"],
+                    gst=s["gst"],
+                    trade_lines=s["trade_lines"],
+                    closed_count=s["closed_count"],
+                    open_count=s["open_count"],
+                    date_str=today_str,
+                )
+                self._mark_eod_sent_today(today_str)
             return
 
         open_ltps = self._fetch_open_position_ltps(expiry_date)
@@ -355,9 +392,9 @@ class KingBot:
         self._maybe_send_scan_ping(now, mode, scan_notes)
 
     def run_until_eod(self, expiry_date: str, interval_seconds: int = 60) -> None:
-        eod_sent_date = None
         while True:
             now = datetime.now(IST)
+            today_str = now.strftime("%Y-%m-%d")
             cal = self.calendar_bot.check(now.date())
             if cal.get("holiday"):
                 _log(f"NSE holiday on {now.date()}; exiting loop.")
@@ -365,9 +402,8 @@ class KingBot:
 
             mode = self.timer.get_session(now)
             if mode == SessionMode.TRADING_SHUTDOWN and now.hour >= 15 and now.minute >= 30:
-                if eod_sent_date != now.strftime("%Y-%m-%d"):
+                if not self._has_sent_eod_today(today_str):
                     self.run_once(expiry_date=expiry_date)
-                    eod_sent_date = now.strftime("%Y-%m-%d")
                 _log("EOD reached; stopping continuous loop.")
                 return
 
