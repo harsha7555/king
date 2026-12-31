@@ -2,32 +2,43 @@ name: KING BOT 24/7 Runner
 
 on:
   schedule:
-    - cron: "0 1 * * 1-5"      # 06:30 AM IST (pre-market)
-    - cron: "45 3 * * 1-5"     # 09:15 AM IST (market open)
-    - cron: "30 9 * * 1-5"     # 03:00 PM IST (EOD / square-off window)
+    - cron: "15 3 * * 1-5"   # 08:45 IST (pre-market brief)
+    - cron: "45 3 * * 1-5"   # 09:15 IST (market open)
   workflow_dispatch:
     inputs:
       expiry_date:
-        description: "Option expiry YYYY-MM-DD"
+        description: "Option expiry date (YYYY-MM-DD, optional)"
         required: false
-        default: "2026-12-31"
-
-permissions:
-  contents: write
+        default: ""
+      loop_seconds:
+        description: "Polling interval in seconds"
+        required: false
+        default: "60"
+      continuous:
+        description: "Run continuously until 15:30 IST (true/false)"
+        required: false
+        default: "true"
+      telegram_log_ping:
+        description: "Send periodic scan log PNGs (0/1)"
+        required: false
+        default: "0"
 
 concurrency:
-  group: king-bot-${{ github.ref }}
+  group: king-bot-market-session
   cancel-in-progress: false
 
 jobs:
   run-king-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 420
+    permissions:
+      contents: write
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -38,29 +49,40 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run KING BOT live paper trading cycle
+      - name: Restore persisted state & DB
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          git fetch origin king-state || true
+          git checkout origin/king-state -- data/ 2>/dev/null || true
+
+      - name: Run KING BOT
         env:
           PYTHONUNBUFFERED: "1"
+          TZ: "Asia/Kolkata"
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          EXPIRY_DATE: ${{ github.event.inputs.expiry_date || '2026-12-31' }}
-          KING_CONTINUOUS: "1"
-          KING_LOOP_SECONDS: "60"
-          KING_TELEGRAM_LOG_PING: "1"
+          KING_CONTINUOUS: ${{ github.event.inputs.continuous || 'true' }}
+          KING_LOOP_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}
+          KING_TELEGRAM_LOG_PING: ${{ github.event.inputs.telegram_log_ping || '0' }}
+          KING_EXPIRY_DATE: ${{ github.event.inputs.expiry_date || '' }}
         run: |
-          python -u -m king_bot.main
+          python -m king_bot.main
 
-      - name: Persist SQLite database and state
+      - name: Persist SQLite ledger & day markers
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name "king-bot-actions"
-          git config user.email "actions@users.noreply.github.com"
-          git pull --rebase --autostash origin main || true
-          git add king_bot.db || true
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update king_bot.db [skip ci]"
-            git push
+          mkdir -p data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B king-state
+          git add -f data/*.db data/*.txt 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: persist KING BOT state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push -f origin king-state
           fi
