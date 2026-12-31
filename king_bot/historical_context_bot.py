@@ -53,7 +53,11 @@ class HistoricalContextBot:
             if not callable(fn):
                 continue
             try:
-                res = fn(inst_key, interval="day", days=365) if method_name == "get_historical_candles" else fn(inst_key)
+                res = (
+                    fn(inst_key, interval="day", days=365)
+                    if method_name == "get_historical_candles"
+                    else fn(inst_key)
+                )
                 if isinstance(res, list) and res:
                     return res
                 if isinstance(res, dict) and res.get("candles"):
