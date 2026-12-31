@@ -77,10 +77,13 @@ class KingBot:
                     extra_ids.append(cid)
 
         token = (cfg.telegram_bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
-        primary_cid = (cfg.telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_GROUP_ID", "")).strip()
+        primary_cid = (
+            cfg.telegram_chat_id or os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_GROUP_ID", "")
+        ).strip()
         self.telegram_bot = TelegramReportingBot(token, primary_cid, chat_ids=extra_ids or None)
         _log(f"Telegram targets configured: {self.telegram_bot.chat_ids}")
 
+        os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
         self.db_bot = DatabaseAnalyticsBot(cfg.db_path)
         self._last_zero_ltp_alert_ts = 0.0
         self._last_scan_ping_ts = 0.0
@@ -270,7 +273,9 @@ class KingBot:
                 scan_notes.append(f"{symbol}: NO_SIGNAL")
                 continue
 
-            if not self.heatmap_bot.bias_aligned(symbol, signal["option_type"], heatmap_pct, is_event_signal=bool(event_sig)):
+            if not self.heatmap_bot.bias_aligned(
+                symbol, signal["option_type"], heatmap_pct, is_event_signal=bool(event_sig)
+            ):
                 scan_notes.append(f"{symbol}: HM_BIAS_SKIP")
                 continue
 
@@ -315,7 +320,9 @@ class KingBot:
                 continue
 
             lot_size = int(chosen.get("lot_size") or chosen.get("qty") or 1)
-            sizing = self.sizing_bot.size_trade(entry_price, lot_size, self.paper_engine.open_positions, self.charges_bot)
+            sizing = self.sizing_bot.size_trade(
+                entry_price, lot_size, self.paper_engine.open_positions, self.charges_bot
+            )
             if not sizing.get("allowed"):
                 scan_notes.append(f"{symbol}: {sizing.get('reason')}")
                 continue
@@ -348,7 +355,9 @@ class KingBot:
             trade.setdefault("status", "OPEN")
 
             self.db_bot.record_trade(trade)
-            self.telegram_bot.send_trade_report(trade, capital=self.cfg.paper_capital, capital_left=sizing["capital_left"])
+            self.telegram_bot.send_trade_report(
+                trade, capital=self.cfg.paper_capital, capital_left=sizing["capital_left"]
+            )
 
         if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
