@@ -139,7 +139,7 @@ class KingBot:
         lines = [f"Time: {now.strftime('%H:%M:%S')} IST | Mode: {mode.name}"] + summary_lines[:4]
         self.telegram_bot.send_png("KING BOT SCAN LOG", lines, badge="SCAN", accent=(56, 189, 248))
 
-    def _fetch_open_position_ltps(self, expiry_date: str) -> dict[str, float]:
+    def _fetch_open_position_ltps(self, expiry_date: str = "") -> dict[str, float]:
         ltp_by_option: dict[str, float] = {}
         if not self.cfg.upstox_access_token:
             return ltp_by_option
@@ -149,8 +149,8 @@ class KingBot:
             inst_key = self.cfg.fo_stocks.get(sym)
             if not inst_key or not opt_label:
                 continue
-            eff_exp = pos.get("expiry") or self.data_bot.resolve_expiry(inst_key, expiry_date)
-            chain_raw = self.data_bot.get_option_chain(inst_key, eff_exp)
+            exp_meta = self.data_bot.resolve_expiry_meta(inst_key, preferred_expiry=pos.get("expiry") or expiry_date)
+            chain_raw = self.data_bot.get_option_chain(inst_key, exp_meta["expiry"])
             opt_type = "CE" if opt_label.endswith("CE") else "PE"
             for row in self.option_chain_bot.parse_chain(chain_raw, opt_type) or []:
                 if f"{int(row['strike'])} {row['option_type']}" == opt_label:
@@ -160,7 +160,7 @@ class KingBot:
                     break
         return ltp_by_option
 
-    def run_once(self, expiry_date: str) -> None:
+    def run_once(self, expiry_date: str = "") -> None:
         now = self.timer.now_ist()
         today_str = now.strftime("%Y-%m-%d")
         mode = self.timer.get_session(now)
@@ -190,7 +190,7 @@ class KingBot:
             return
 
         if mode == SessionMode.TRADING_SHUTDOWN:
-            eod_ltps = self._fetch_open_position_ltps(expiry_date)
+            eod_ltps = self._fetch_open_position_ltps()
             for closed_trade in self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF"):
                 self.db_bot.record_trade(closed_trade)
                 self.telegram_bot.send_exit_report(closed_trade, capital=self.cfg.paper_capital)
@@ -216,7 +216,7 @@ class KingBot:
                 self._write_marker_today("eod_report_sent.txt", today_str)
             return
 
-        open_ltps = self._fetch_open_position_ltps(expiry_date)
+        open_ltps = self._fetch_open_position_ltps()
         for closed_trade in self.paper_engine.evaluate_exits(open_ltps):
             self.db_bot.record_trade(closed_trade)
             self.telegram_bot.send_exit_report(closed_trade, capital=self.cfg.paper_capital)
@@ -279,7 +279,8 @@ class KingBot:
                 scan_notes.append(f"{symbol}: HM_BIAS_SKIP")
                 continue
 
-            eff_expiry = self.data_bot.resolve_expiry(inst_key, expiry_date)
+            exp_meta = self.data_bot.resolve_expiry_meta(inst_key)
+            eff_expiry = exp_meta["expiry"]
             chain_raw = self.data_bot.get_option_chain(inst_key, eff_expiry)
             parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
             quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
@@ -328,6 +329,7 @@ class KingBot:
                 continue
 
             _greeks = self.greeks_bot.evaluate(chosen)
+            chosen_expiry = chosen.get("expiry") or eff_expiry
             raw_trade = self.paper_engine.open_paper_trade(
                 symbol=symbol,
                 option_label=option_label,
@@ -336,7 +338,7 @@ class KingBot:
                 risk=perm["risk"],
                 entry_price=entry_price,
                 qty=sizing["qty"],
-                expiry=chosen.get("expiry") or eff_expiry,
+                expiry=chosen_expiry,
                 oi=int(chosen.get("oi") or 0),
                 volume=int(chosen.get("volume") or 0),
             )
@@ -348,7 +350,7 @@ class KingBot:
             trade.setdefault("stock", symbol)
             trade.setdefault("option", option_label)
             trade.setdefault("strategy", signal["strategy"])
-            trade.setdefault("expiry", chosen.get("expiry") or eff_expiry)
+            trade["expiry"] = f"{chosen_expiry} ({exp_meta['dte']}d)"
             trade["qty"] = sizing["qty"]
             trade["used_capital"] = sizing["used_capital"]
             trade["gate_note"] = gate_note
@@ -363,7 +365,7 @@ class KingBot:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
         self._maybe_send_scan_ping(now, mode, scan_notes)
 
-    def run_until_eod(self, expiry_date: str, interval_seconds: int = 60) -> None:
+    def run_until_eod(self, expiry_date: str = "", interval_seconds: int = 60) -> None:
         while True:
             now = datetime.now(IST)
             today_str = now.strftime("%Y-%m-%d")
@@ -373,10 +375,10 @@ class KingBot:
             minutes_ist = now.hour * 60 + now.minute
             if mode == SessionMode.TRADING_SHUTDOWN and minutes_ist >= (15 * 60 + 30):
                 if self._eod_sent_date != today_str and not self._has_marker_today("eod_report_sent.txt", today_str):
-                    self.run_once(expiry_date=expiry_date)
+                    self.run_once()
                 return
             try:
-                self.run_once(expiry_date=expiry_date)
+                self.run_once()
             except Exception as exc:
                 _log(f"Loop error: {exc}")
             time.sleep(max(10, int(interval_seconds)))
@@ -386,6 +388,6 @@ if __name__ == "__main__":
     cfg = KingConfig()
     bot = KingBot(cfg)
     if os.getenv("KING_CONTINUOUS", "1").strip().lower() in ("1", "true", "yes"):
-        bot.run_until_eod(expiry_date=cfg.expiry_date, interval_seconds=int(os.getenv("KING_LOOP_SECONDS", "60")))
+        bot.run_until_eod(interval_seconds=int(os.getenv("KING_LOOP_SECONDS", "60")))
     else:
-        bot.run_once(expiry_date=cfg.expiry_date)
+        bot.run_once()
