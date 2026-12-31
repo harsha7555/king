@@ -147,11 +147,18 @@ class DatabaseAnalyticsBot:
         target_date = date_str or datetime.now(IST).strftime("%Y-%m-%d")
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT strategy, gross_pnl, charges, gst, pnl, status FROM trades WHERE date = ?",
+                """
+                SELECT stock, option_label, ist_time, exit_time, strategy,
+                       gross_pnl, charges, gst, pnl, status, exit_reason
+                FROM trades
+                WHERE date = ?
+                ORDER BY ist_time ASC
+                """,
                 (target_date,),
             ).fetchall()
 
         closed = [r for r in rows if r["status"] == "CLOSED"]
+        open_rows = [r for r in rows if r["status"] != "CLOSED"]
         winning = sum(1 for r in closed if float(r["pnl"] or 0.0) > 0)
         loss = sum(1 for r in closed if float(r["pnl"] or 0.0) < 0)
         gross_pnl = round(sum(float(r["gross_pnl"] or 0.0) for r in closed), 2)
@@ -165,8 +172,21 @@ class DatabaseAnalyticsBot:
             by_strat[s] = by_strat.get(s, 0.0) + float(r["pnl"] or 0.0)
         best_strategy = max(by_strat.items(), key=lambda x: x[1])[0] if by_strat else "N/A"
 
+        trade_lines: list[str] = []
+        for idx, r in enumerate(rows, start=1):
+            sym = r["stock"] or ""
+            opt = r["option_label"] or ""
+            t_in = r["ist_time"] or "--:--:--"
+            t_out = r["exit_time"] or "OPEN"
+            pnl_val = float(r["pnl"] or 0.0)
+            sign = "+" if pnl_val > 0 else ""
+            trade_lines.append(f"{idx}.{sym} {opt} {t_in}->{t_out} {sign}{pnl_val:.2f}")
+
         return {
+            "date": target_date,
             "trades": len(rows),
+            "open_count": len(open_rows),
+            "closed_count": len(closed),
             "winning": winning,
             "loss": loss,
             "gross_pnl": gross_pnl,
@@ -174,4 +194,5 @@ class DatabaseAnalyticsBot:
             "gst": total_gst,
             "pnl": total_pnl,
             "best_strategy": best_strategy,
+            "trade_lines": trade_lines,
         }
