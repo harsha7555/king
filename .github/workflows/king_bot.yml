@@ -17,7 +17,7 @@ on:
       telegram_log_ping:
         description: "Send periodic scan log PNGs (0/1)"
         required: false
-        default: "0"
+        default: "1"
 
 concurrency:
   group: king-bot-market-session
@@ -62,9 +62,16 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          KING_INSTRUMENT_OVERRIDES: ${{ secrets.KING_INSTRUMENT_OVERRIDES }}
+          KING_INCLUDE_MIDCAPS: "1"
+          KING_MIDCAP_CHAIN_CAP: "3"
+          KING_REASON_TAGS_AFTER_IST: "12:30"
           KING_CONTINUOUS: ${{ github.event.inputs.continuous || 'true' }}
           KING_LOOP_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}
-          KING_TELEGRAM_LOG_PING: ${{ github.event.inputs.telegram_log_ping || '0' }}
+          KING_TELEGRAM_LOG_PING: ${{ github.event.inputs.telegram_log_ping || '1' }}
+          KING_FEE_DRAG_RATIO: "0.025"
+          KING_PDH_BUFFER_PCT: "0.0025"
+          KING_ALLOW_ZERO_VOL: "1"
         run: |
           python -m king_bot.main
 
