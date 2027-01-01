@@ -91,6 +91,21 @@ class KingBot:
         self._last_scan_ping_ts = 0.0
         self._eod_sent_date: str | None = None
         self._startup_ping_sent_date: str | None = None
+        self._gate_date: str | None = None
+        self.session_polls = 0
+        self.session_gate_counts: Counter[str] = Counter()
+
+    def _reset_gate_tally_if_new_day(self, today_str: str) -> None:
+        if self._gate_date != today_str:
+            self._gate_date = today_str
+            self.session_polls = 0
+            self.session_gate_counts = Counter()
+
+    def _gate_summary_str(self, top_n: int = 5) -> str:
+        if not self.session_gate_counts:
+            return f"polls={self.session_polls} (none)"
+        parts = ", ".join(f"{k}={v}" for k, v in self.session_gate_counts.most_common(top_n))
+        return f"polls={self.session_polls} | {parts}"
 
     def _day_marker_path(self, name: str) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(self.cfg.db_path)), name)
@@ -166,6 +181,7 @@ class KingBot:
     def run_once(self, expiry_date: str = "") -> None:
         now = self.timer.now_ist()
         today_str = now.strftime("%Y-%m-%d")
+        self._reset_gate_tally_if_new_day(today_str)
         mode = self.timer.get_session(now)
 
         if self._startup_ping_sent_date != today_str:
@@ -212,6 +228,8 @@ class KingBot:
             for closed_trade in self.paper_engine.square_off_all(eod_ltps, reason="EOD_SQUAREOFF"):
                 self.db_bot.record_trade(closed_trade)
                 self.telegram_bot.send_exit_report(closed_trade, capital=self.cfg.paper_capital)
+            gate_summary = self._gate_summary_str()
+            _log(f"[GATE-SUMMARY] {today_str} | {gate_summary}")
             if self._eod_sent_date != today_str and not self._has_marker_today("eod_report_sent.txt", today_str):
                 s = self.db_bot.daily_summary(today_str)
                 self.telegram_bot.send_eod_report(
@@ -229,6 +247,7 @@ class KingBot:
                     open_count=s["open_count"],
                     date_str=today_str,
                     capital=self.cfg.paper_capital,
+                    gate_summary=gate_summary,
                 )
                 self._eod_sent_date = today_str
                 self._write_marker_today("eod_report_sent.txt", today_str)
@@ -259,6 +278,8 @@ class KingBot:
         trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
         perm = self.risk_bot.check(mode, trades_today, self.cfg.allowed_instrument_type)
         if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED") or not self.cfg.upstox_access_token:
+            code = "NO_TOKEN" if not self.cfg.upstox_access_token else f"RISK_{perm['permission'].replace(' ', '_')}"
+            self.session_gate_counts[code] += 1
             _log(f"Skip entry scan | permission={perm['permission']} | has_token={bool(self.cfg.upstox_access_token)}")
             return
 
@@ -282,6 +303,7 @@ class KingBot:
         reason_counts: Counter[str] = Counter()
 
         for symbol, inst_key in ranked_stocks:
+            self.session_polls += 1
             is_midcap = symbol in MIDCAP_FO_KEYS
             raw_candles = self.data_bot.get_intraday_candles(inst_key)
             src_tag = "LIVE"
@@ -294,6 +316,7 @@ class KingBot:
                 src_tag = "SEED"
             if df.empty:
                 reason_counts["NO_CANDLES"] += 1
+                self.session_gate_counts["NO_CANDLES"] += 1
                 scan_notes.append(f"{symbol}:NO_CANDLES({src_tag})" if show_reason_tags else f"{symbol}: NO_CANDLES")
                 continue
 
@@ -303,6 +326,7 @@ class KingBot:
             if not signal or signal["option_type"] not in self.cfg.allowed_option_types:
                 code = veto_reason if show_reason_tags else "NO_SIGNAL"
                 reason_counts[code] += 1
+                self.session_gate_counts[veto_reason or "NO_SIGNAL"] += 1
                 scan_notes.append(f"{symbol}:{code}/{src_tag}" if show_reason_tags else f"{symbol}: NO_SIGNAL")
                 continue
 
@@ -310,11 +334,13 @@ class KingBot:
                 symbol, signal["option_type"], heatmap_pct, is_event_signal=bool(event_sig)
             ):
                 reason_counts["HM_BIAS_SKIP"] += 1
+                self.session_gate_counts["HM_BIAS_SKIP"] += 1
                 scan_notes.append(f"{symbol}:HM_BIAS_SKIP")
                 continue
 
             if is_midcap and midcap_chains_used >= midcap_chain_cap:
                 reason_counts["MIDCAP_CAP"] += 1
+                self.session_gate_counts["MIDCAP_CAP"] += 1
                 scan_notes.append(f"{symbol}:MIDCAP_CAP")
                 continue
 
@@ -338,12 +364,14 @@ class KingBot:
             )
             if not chosen:
                 reason_counts["NO_STRIKE"] += 1
+                self.session_gate_counts["NO_STRIKE"] += 1
                 scan_notes.append(f"{symbol}:NO_STRIKE")
                 continue
 
             entry_price = float(chosen.get("ltp") or 0.0)
             option_label = f"{int(chosen['strike'])} {chosen['option_type']}"
             if entry_price <= 0.0:
+                self.session_gate_counts["ZERO_OPTION_LTP"] += 1
                 zero_ltp_contracts.append(f"{symbol} {option_label}")
                 continue
 
@@ -361,6 +389,7 @@ class KingBot:
             )
             if not eligible:
                 reason_counts[gate_note] += 1
+                self.session_gate_counts[gate_note] += 1
                 scan_notes.append(f"{symbol}:{gate_note}")
                 continue
 
@@ -371,6 +400,7 @@ class KingBot:
             if not sizing.get("allowed"):
                 reason_code = str(sizing.get("reason") or "SIZE_BLOCK")
                 reason_counts[reason_code] += 1
+                self.session_gate_counts[reason_code] += 1
                 scan_notes.append(f"{symbol}:{reason_code}")
                 continue
 
@@ -402,6 +432,7 @@ class KingBot:
             trade["gate_note"] = gate_note
             trade.setdefault("status", "OPEN")
 
+            self.session_gate_counts["TRADES_OPENED"] += 1
             self.db_bot.record_trade(trade)
             self.telegram_bot.send_trade_report(
                 trade, capital=self.cfg.paper_capital, capital_left=sizing["capital_left"]
