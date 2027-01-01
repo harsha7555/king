@@ -50,18 +50,24 @@ class UpstoxMarketDataBot:
     def get_intraday_candles(self, instrument_key: str, interval: str = "5minute") -> list[dict[str, Any]]:
         if not self.access_token or not instrument_key:
             return []
-        try:
-            resp = requests.get(
-                f"{self.BASE_URL}/historical-candle/intraday/{instrument_key}/{interval}",
-                headers=self._headers(),
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            candles = ((resp.json() or {}).get("data") or {}).get("candles") or []
-            return self._normalize_candles(candles)
-        except Exception as exc:
-            print(f"[Upstox] Intraday error ({instrument_key}): {exc}", flush=True)
-            return []
+        encoded_key = requests.utils.quote(instrument_key, safe="")
+        urls = (
+            f"{self.BASE_URL}/historical-candle/intraday/{encoded_key}/{interval}",
+            f"{self.BASE_URL}/historical-candle/intraday/{instrument_key}/{interval}",
+        )
+        for url in urls:
+            try:
+                resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
+                if resp.status_code == 400:
+                    continue
+                resp.raise_for_status()
+                candles = ((resp.json() or {}).get("data") or {}).get("candles") or []
+                rows = self._normalize_candles(candles)
+                if rows:
+                    return rows
+            except Exception as exc:
+                print(f"[Upstox] Intraday error ({instrument_key}): {exc}", flush=True)
+        return []
 
     def get_historical_candles(
         self,
@@ -78,20 +84,24 @@ class UpstoxMarketDataBot:
         end_dt = datetime.now(IST).date()
         start_dt = end_dt - timedelta(days=max(7, int(days)))
         encoded_key = requests.utils.quote(instrument_key, safe="")
-        url = (
-            f"{self.BASE_URL}/historical-candle/{encoded_key}/{interval}/"
-            f"{end_dt.isoformat()}/{start_dt.isoformat()}"
-        )
-        try:
-            resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
-            resp.raise_for_status()
-            candles = ((resp.json() or {}).get("data") or {}).get("candles") or []
-            rows = self._normalize_candles(candles)
-            self._hist_cache[cache_key] = rows
-            return rows
-        except Exception as exc:
-            print(f"[Upstox] Historical error ({instrument_key}, {days}d): {exc}", flush=True)
-            return []
+        for key_arg in (encoded_key, instrument_key):
+            url = (
+                f"{self.BASE_URL}/historical-candle/{key_arg}/{interval}/"
+                f"{end_dt.isoformat()}/{start_dt.isoformat()}"
+            )
+            try:
+                resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
+                if resp.status_code == 400:
+                    continue
+                resp.raise_for_status()
+                candles = ((resp.json() or {}).get("data") or {}).get("candles") or []
+                rows = self._normalize_candles(candles)
+                if rows:
+                    self._hist_cache[cache_key] = rows
+                    return rows
+            except Exception as exc:
+                print(f"[Upstox] Historical error ({instrument_key}, {days}d): {exc}", flush=True)
+        return []
 
     @staticmethod
     def _extract_expiry_str(contract: dict[str, Any]) -> str:
@@ -117,7 +127,7 @@ class UpstoxMarketDataBot:
             resp.raise_for_status()
             contracts = (resp.json() or {}).get("data") or []
             today_str = datetime.now(IST).strftime("%Y-%m-%d")
-            expiries = sorted(
+            return sorted(
                 {
                     exp
                     for c in contracts
@@ -126,7 +136,6 @@ class UpstoxMarketDataBot:
                     if len(exp) == 10 and exp >= today_str
                 }
             )
-            return expiries
         except Exception as exc:
             print(f"[Upstox] Expiry list error ({instrument_key}): {exc}", flush=True)
             return []
