@@ -26,7 +26,7 @@ concurrency:
 jobs:
   run-king-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 420
+    timeout-minutes: 480
     permissions:
       contents: write
 
@@ -61,6 +61,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
           KING_CONTINUOUS: ${{ github.event.inputs.continuous || 'true' }}
           KING_LOOP_SECONDS: ${{ github.event.inputs.loop_seconds || '60' }}
           KING_TELEGRAM_LOG_PING: ${{ github.event.inputs.telegram_log_ping || '0' }}
