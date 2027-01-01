@@ -70,7 +70,6 @@ class TelegramReportingBot:
         badge: str = "INFO",
         accent: tuple[int, int, int] = (56, 189, 248),
     ) -> bytes:
-        # Mobile-friendly portrait/near-square ratio so Telegram doesn't crop edges.
         width = 720
         pad_x = 36
         row_h = 40
@@ -86,24 +85,19 @@ class TelegramReportingBot:
         img = Image.new("RGB", (width, height), (15, 23, 42))
         draw = ImageDraw.Draw(img)
 
-        # Top accent bar & outer subtle border
         draw.rectangle([0, 0, width, 12], fill=accent)
         draw.rectangle([12, 24, width - 12, height - 18], outline=(30, 41, 59), width=2)
 
-        # Badge pill
         badge_text = badge[:10].upper()
         badge_font = self._load_font(22, bold=True)
         draw.rounded_rectangle([pad_x, 42, pad_x + 140, 82], radius=8, fill=accent)
         draw.text((pad_x + 18, 50), badge_text, fill=(15, 23, 42), font=badge_font)
 
-        # Title (wrapped cleanly below badge if long)
         title_font = self._load_font(28, bold=True)
         draw.text((pad_x + 160, 46), title[:26], fill=(248, 250, 252), font=title_font)
 
-        # Divider line
         draw.line([(pad_x, 102), (width - pad_x, 102)], fill=(51, 65, 85), width=2)
 
-        # Body lines
         body_font = self._load_font(24, bold=False)
         y = 124
         for line in wrapped_lines:
@@ -116,7 +110,6 @@ class TelegramReportingBot:
             draw.text((pad_x, y), line, fill=color, font=body_font)
             y += row_h
 
-        # Footer brand line
         footer_font = self._load_font(18, bold=False)
         draw.text((pad_x, height - 42), "KING BOT • Paper Trading • IST", fill=(100, 116, 139), font=footer_font)
 
