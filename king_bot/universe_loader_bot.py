@@ -80,4 +80,33 @@ class UniverseLoaderBot:
             for sym, key in src.items():
                 s = str(sym or "").strip().upper()
                 k = str(key or "").strip()
-                if s and k and k not in INVALID
+                if s and k and k not in INVALID_KEYS_TO_SKIP:
+                    merged[s] = k
+
+        include_midcaps = os.getenv("KING_INCLUDE_MIDCAPS", "1").strip().lower() in ("1", "true", "yes")
+        if include_midcaps:
+            allowed_mid = self._parse_midcap_filter()
+            for sym, key in MIDCAP_FO_KEYS.items():
+                if allowed_mid is not None and sym not in allowed_mid:
+                    continue
+                if sym not in merged and key not in INVALID_KEYS_TO_SKIP:
+                    merged[sym] = key
+
+        for sym, key in self._parse_overrides().items():
+            merged[sym] = key
+
+        for sym in extra_symbols or []:
+            s = str(sym or "").strip().upper()
+            if s and s not in merged and s in DEFAULT_NIFTY50_KEYS:
+                merged[s] = DEFAULT_NIFTY50_KEYS[s]
+
+        limit = max(1, int(max_symbols or 32))
+        out = dict(list(merged.items())[:limit])
+        mid_count = sum(1 for s in out if s in MIDCAP_FO_KEYS)
+        print(
+            f"[UniverseLoader] Universe loaded | mode={mode} | count={len(out)} "
+            f"(core={len(out) - mid_count}, midcap={mid_count}) | "
+            f"symbols={list(out.keys())[:10]}...",
+            flush=True,
+        )
+        return out
