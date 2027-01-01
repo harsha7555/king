@@ -133,7 +133,7 @@ class KingBot:
         self.telegram_bot.send_png("RED ALERT: LTP IS 0", lines, badge="ALERT", accent=(239, 68, 68))
 
     def _maybe_send_scan_ping(self, now, mode: SessionMode, summary_lines: list[str]) -> None:
-        enabled = os.getenv("KING_TELEGRAM_LOG_PING", "0").strip().lower() in ("1", "true", "yes")
+        enabled = os.getenv("KING_TELEGRAM_LOG_PING", "1").strip().lower() in ("1", "true", "yes")
         if not enabled or (time.time() - self._last_scan_ping_ts) < SCAN_PING_INTERVAL_SECONDS:
             return
         self._last_scan_ping_ts = time.time()
@@ -169,6 +169,17 @@ class KingBot:
         if self._startup_ping_sent_date != today_str:
             self._startup_ping_sent_date = today_str
             _log(f"Session start | mode={mode.name} | targets={len(self.telegram_bot.chat_ids)}")
+            if os.getenv("KING_TELEGRAM_STARTUP_PING", "1").strip().lower() in ("1", "true", "yes"):
+                self.telegram_bot.send_png(
+                    "KING BOT ONLINE",
+                    [
+                        f"Date: {today_str} | {now.strftime('%H:%M:%S')} IST",
+                        f"Mode: {mode.name} | Symbols: {len(self.cfg.fo_stocks)}",
+                        f"Targets: {len(self.telegram_bot.chat_ids)} | Cap: Rs.{self.cfg.paper_capital:,.2f}",
+                    ],
+                    badge="LIVE",
+                    accent=(34, 197, 94),
+                )
 
         if mode == SessionMode.PRE_MARKET_INTEL:
             if self.calendar_bot.check(now.date())["holiday"]:
@@ -256,7 +267,7 @@ class KingBot:
         ranked_stocks, heatmap_pct = self.heatmap_bot.rank_symbols(
             self.cfg.fo_stocks,
             ltp_map=ltp_map,
-            top_n=min(15, len(self.cfg.fo_stocks)),
+            top_n=min(20, len(self.cfg.fo_stocks)),
         )
         zero_ltp_contracts: list[str] = []
         scan_notes: list[str] = []
@@ -368,7 +379,7 @@ class KingBot:
             )
 
         if scan_notes:
-            _log("Scan summary: " + " | ".join(scan_notes[:8]))
+            _log("Scan summary: " + " | ".join(scan_notes[:10]))
         if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
         self._maybe_send_scan_ping(now, mode, scan_notes)
