@@ -7,19 +7,39 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class UpstoxMarketDataBot:
-    BASE_URL = "https://api.upstox.com/v2"
+    V2_BASE = "https://api.upstox.com/v2"
+    V3_BASE = "https://api.upstox.com/v3"
 
     def __init__(self, access_token: str, timeout: int = 12):
         self.access_token = (access_token or "").strip()
         self.timeout = timeout
         self._expiry_cache: dict[str, dict[str, Any]] = {}
         self._hist_cache: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        self._logged_errors: set[str] = set()
 
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.access_token}",
             "Accept": "application/json",
         }
+
+    def _log_once(self, key: str, msg: str) -> None:
+        if key not in self._logged_errors:
+            self._logged_errors.add(key)
+            print(msg, flush=True)
+
+    @staticmethod
+    def _interval_to_v3(interval: str) -> tuple[str, str]:
+        s = (interval or "5minute").strip().lower()
+        if s in ("day", "1d", "days"):
+            return "days", "1"
+        if s.endswith("minute"):
+            num = s.replace("minute", "") or "5"
+            return "minutes", num
+        if s.endswith("hour"):
+            num = s.replace("hour", "") or "1"
+            return "hours", num
+        return "minutes", "5"
 
     def get_ltp_quotes(self, instrument_keys: list[str]) -> dict[str, Any]:
         if not self.access_token or not instrument_keys:
@@ -32,7 +52,7 @@ class UpstoxMarketDataBot:
                 continue
             try:
                 resp = requests.get(
-                    f"{self.BASE_URL}/market-quote/ltp",
+                    f"{self.V2_BASE}/market-quote/ltp",
                     headers=self._headers(),
                     params={"instrument_key": ",".join(batch)},
                     timeout=self.timeout,
@@ -44,21 +64,27 @@ class UpstoxMarketDataBot:
                     if key:
                         out[key] = payload
             except Exception as exc:
-                print(f"[Upstox] LTP batch error: {exc}", flush=True)
+                self._log_once("ltp_batch", f"[Upstox] LTP batch error: {exc}")
         return out
 
     def get_intraday_candles(self, instrument_key: str, interval: str = "5minute") -> list[dict[str, Any]]:
         if not self.access_token or not instrument_key:
             return []
         encoded_key = requests.utils.quote(instrument_key, safe="")
-        urls = (
-            f"{self.BASE_URL}/historical-candle/intraday/{encoded_key}/{interval}",
-            f"{self.BASE_URL}/historical-candle/intraday/{instrument_key}/{interval}",
-        )
-        for url in urls:
+        unit, num = self._interval_to_v3(interval)
+        candidates = [
+            f"{self.V3_BASE}/historical-candle/intraday/{encoded_key}/{unit}/{num}",
+            f"{self.V2_BASE}/historical-candle/intraday/{encoded_key}/{interval}",
+            f"{self.V2_BASE}/historical-candle/intraday/{instrument_key}/{interval}",
+        ]
+        for url in candidates:
             try:
                 resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
-                if resp.status_code == 400:
+                if resp.status_code in (400, 404):
+                    self._log_once(
+                        f"intra_{instrument_key}_{resp.status_code}",
+                        f"[Upstox] Intraday {resp.status_code} ({instrument_key}): {resp.text[:180]}",
+                    )
                     continue
                 resp.raise_for_status()
                 candles = ((resp.json() or {}).get("data") or {}).get("candles") or []
@@ -66,7 +92,7 @@ class UpstoxMarketDataBot:
                 if rows:
                     return rows
             except Exception as exc:
-                print(f"[Upstox] Intraday error ({instrument_key}): {exc}", flush=True)
+                self._log_once(f"intra_exc_{instrument_key}", f"[Upstox] Intraday error ({instrument_key}): {exc}")
         return []
 
     def get_historical_candles(
@@ -84,14 +110,20 @@ class UpstoxMarketDataBot:
         end_dt = datetime.now(IST).date()
         start_dt = end_dt - timedelta(days=max(7, int(days)))
         encoded_key = requests.utils.quote(instrument_key, safe="")
-        for key_arg in (encoded_key, instrument_key):
-            url = (
-                f"{self.BASE_URL}/historical-candle/{key_arg}/{interval}/"
-                f"{end_dt.isoformat()}/{start_dt.isoformat()}"
-            )
+        unit, num = self._interval_to_v3(interval)
+        candidates = [
+            f"{self.V3_BASE}/historical-candle/{encoded_key}/{unit}/{num}/{end_dt.isoformat()}/{start_dt.isoformat()}",
+            f"{self.V2_BASE}/historical-candle/{encoded_key}/{interval}/{end_dt.isoformat()}/{start_dt.isoformat()}",
+            f"{self.V2_BASE}/historical-candle/{instrument_key}/{interval}/{end_dt.isoformat()}/{start_dt.isoformat()}",
+        ]
+        for url in candidates:
             try:
                 resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
-                if resp.status_code == 400:
+                if resp.status_code in (400, 404):
+                    self._log_once(
+                        f"hist_{instrument_key}_{resp.status_code}",
+                        f"[Upstox] Historical {resp.status_code} ({instrument_key}): {resp.text[:180]}",
+                    )
                     continue
                 resp.raise_for_status()
                 candles = ((resp.json() or {}).get("data") or {}).get("candles") or []
@@ -100,7 +132,7 @@ class UpstoxMarketDataBot:
                     self._hist_cache[cache_key] = rows
                     return rows
             except Exception as exc:
-                print(f"[Upstox] Historical error ({instrument_key}, {days}d): {exc}", flush=True)
+                self._log_once(f"hist_exc_{instrument_key}", f"[Upstox] Historical error ({instrument_key}): {exc}")
         return []
 
     @staticmethod
@@ -119,7 +151,7 @@ class UpstoxMarketDataBot:
             return []
         try:
             resp = requests.get(
-                f"{self.BASE_URL}/option/contract",
+                f"{self.V2_BASE}/option/contract",
                 headers=self._headers(),
                 params={"instrument_key": instrument_key},
                 timeout=self.timeout,
@@ -137,7 +169,7 @@ class UpstoxMarketDataBot:
                 }
             )
         except Exception as exc:
-            print(f"[Upstox] Expiry list error ({instrument_key}): {exc}", flush=True)
+            self._log_once(f"exp_{instrument_key}", f"[Upstox] Expiry list error ({instrument_key}): {exc}")
             return []
 
     def resolve_expiry_meta(
@@ -197,7 +229,7 @@ class UpstoxMarketDataBot:
             return {}
         try:
             resp = requests.get(
-                f"{self.BASE_URL}/option/chain",
+                f"{self.V2_BASE}/option/chain",
                 headers=self._headers(),
                 params={"instrument_key": instrument_key, "expiry_date": expiry_date},
                 timeout=self.timeout,
@@ -205,7 +237,7 @@ class UpstoxMarketDataBot:
             resp.raise_for_status()
             return resp.json() or {}
         except Exception as exc:
-            print(f"[Upstox] Option chain error ({instrument_key}): {exc}", flush=True)
+            self._log_once(f"chain_{instrument_key}", f"[Upstox] Option chain error ({instrument_key}): {exc}")
             return {}
 
     @staticmethod
