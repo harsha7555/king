@@ -1,52 +1,68 @@
 import io
-import textwrap
-from typing import Any
-import requests
+import os
+from typing import Iterable, Optional
 from PIL import Image, ImageDraw, ImageFont
-
-
-def _load_font(size: int, bold: bool = False):
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ]
-    )
-    for path in candidates:
-        try:
-            return ImageFont.truetype(path, size=size)
-        except Exception:
-            continue
-    return ImageFont.load_default()
+import requests
 
 
 class TelegramReportingBot:
-    def __init__(self, bot_token: str, primary_chat_id: str, chat_ids: list[str] | None = None):
+    def __init__(
+        self,
+        bot_token: str,
+        chat_id: str,
+        chat_ids: Optional[Iterable[str]] = None,
+        timeout: int = 15,
+    ):
         self.bot_token = (bot_token or "").strip()
-        bot_user_id = self.bot_token.split(":", 1)[0].strip() if ":" in self.bot_token else ""
+        self.timeout = timeout
+        self.thread_id = (os.getenv("TELEGRAM_MESSAGE_THREAD_ID", "") or "").strip()
+        self.chat_ids: list[str] = []
+
         raw_targets: list[str] = []
-        for item in [primary_chat_id] + list(chat_ids or []):
-            for part in str(item or "").split(","):
+        if chat_ids:
+            for item in chat_ids:
+                for part in str(item or "").split(","):
+                    cid = part.strip()
+                    if cid:
+                        raw_targets.append(cid)
+        if chat_id:
+            for part in str(chat_id or "").split(","):
                 cid = part.strip()
                 if cid:
                     raw_targets.append(cid)
-        cleaned: list[str] = []
-        for cid in raw_targets:
-            if cid == bot_user_id or cid in cleaned:
-                continue
-            cleaned.append(cid)
-        self.chat_ids = cleaned
-        self._header_font = _load_font(26, bold=True)
-        self._body_font = _load_font(22, bold=False)
-        self._sent_entry_ids: set[str] = set()
-        self._sent_exit_ids: set[str] = set()
 
-    def _render_png(
+        bot_user_id = self.bot_token.split(":", 1)[0].strip() if ":" in self.bot_token else ""
+        for cid in raw_targets:
+            if bot_user_id and cid == bot_user_id:
+                print(f"[Telegram] Skipping bot user ID as chat target: {cid}", flush=True)
+                continue
+            if cid not in self.chat_ids:
+                self.chat_ids.append(cid)
+
+        self.chat_id = self.chat_ids[0] if self.chat_ids else ""
+
+    @staticmethod
+    def _load_font(size: int, bold: bool = False):
+        candidates = (
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+            if bold
+            else [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ]
+        )
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    return ImageFont.truetype(path, size=size)
+                except OSError:
+                    pass
+        return ImageFont.load_default()
+
+    def _render_card_png(
         self,
         title: str,
         lines: list[str],
@@ -54,37 +70,46 @@ class TelegramReportingBot:
         accent: tuple[int, int, int] = (56, 189, 248),
     ) -> bytes:
         width = 960
-        pad_x = 44
-        line_h = 36
-        wrapped_lines: list[str] = []
-        for raw in lines or []:
-            wrapped_lines.extend(textwrap.wrap(str(raw), width=68) or [""])
-        wrapped_lines = wrapped_lines[:11]
-        header_h = 68
-        height = max(220, header_h + 24 + len(wrapped_lines) * line_h + 20)
+        row_h = 42
+        height = max(260, 130 + len(lines) * row_h + 40)
         img = Image.new("RGB", (width, height), (15, 23, 42))
         draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, width, header_h], fill=accent)
-        draw.text((pad_x, 20), f"[{badge}] {title}", fill=(15, 23, 42), font=self._header_font)
-        y = header_h + 22
-        for line in wrapped_lines:
-            draw.text((pad_x, y), line, fill=(226, 232, 240), font=self._body_font)
-            y += line_h
+
+        draw.rectangle([0, 0, width, 10], fill=accent)
+        draw.rounded_rectangle([28, 26, 150, 66], radius=8, fill=accent)
+        draw.text((44, 35), badge[:10], fill=(15, 23, 42), font=self._load_font(22, bold=True))
+        draw.text((170, 32), title[:58], fill=(248, 250, 252), font=self._load_font(28, bold=True))
+
+        y = 104
+        for line in lines:
+            color = (226, 232, 240)
+            upper = line.upper()
+            if "PROFIT" in upper or "WIN" in upper or "+RS." in upper or "+₹" in upper:
+                color = (74, 222, 128)
+            elif "LOSS" in upper or "RED ALERT" in upper or "ERROR" in upper:
+                color = (248, 113, 113)
+            draw.text((32, y), str(line)[:96], fill=color, font=self._load_font(22, bold=False))
+            y += row_h
+
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        img.save(buf, format="PNG", optimize=True)
         return buf.getvalue()
 
-    def _send_text_fallback(self, cid: str, text: str) -> None:
-        if not self.bot_token:
-            return
+    def _post_text_fallback(self, cid: str, text: str) -> bool:
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload: dict[str, str] = {"chat_id": cid, "text": text[:4000]}
+        if self.thread_id:
+            payload["message_thread_id"] = self.thread_id
         try:
-            requests.post(
-                f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
-                data={"chat_id": cid, "text": text[:4000]},
-                timeout=15,
-            )
+            r = requests.post(url, data=payload, timeout=self.timeout)
+            if r.ok:
+                print(f"[Telegram] Text fallback sent to {cid}", flush=True)
+                return True
+            print(f"[Telegram] sendMessage failed ({cid}) HTTP {r.status_code}: {r.text[:240]}", flush=True)
+            return False
         except Exception as exc:
-            print(f"[Telegram] fallback text error on {cid}: {exc}", flush=True)
+            print(f"[Telegram] sendMessage exception ({cid}): {exc}", flush=True)
+            return False
 
     def send_png(
         self,
@@ -92,120 +117,97 @@ class TelegramReportingBot:
         lines: list[str],
         badge: str = "INFO",
         accent: tuple[int, int, int] = (56, 189, 248),
-    ) -> None:
+    ) -> bool:
         if not self.bot_token or not self.chat_ids:
-            print("[Telegram] Missing bot_token or chat_ids; skipping send.", flush=True)
-            return
-        png = self._render_png(title, lines, badge=badge, accent=accent)
+            print(
+                f"[Telegram] Missing token/targets (token={bool(self.bot_token)}, targets={len(self.chat_ids)}).",
+                flush=True,
+            )
+            return False
+
+        png_bytes = self._render_card_png(title, lines, badge=badge, accent=accent)
         url = f"https://api.telegram.org/bot{self.bot_token}/sendPhoto"
-        caption = f"[{badge}] {title}"
+        any_ok = False
+        caption = f"{title}\n" + "\n".join(lines[:6])
+
         for cid in list(self.chat_ids):
+            data: dict[str, str] = {"chat_id": cid, "caption": caption[:950]}
+            if self.thread_id:
+                data["message_thread_id"] = self.thread_id
+            files = {"photo": ("king_card.png", io.BytesIO(png_bytes), "image/png")}
             try:
-                resp = requests.post(
-                    url,
-                    data={"chat_id": cid, "caption": caption},
-                    files={"photo": ("report.png", png, "image/png")},
-                    timeout=20,
-                )
-                if resp.status_code == 403:
-                    print(f"[Telegram] 403 forbidden on {cid}; removing target.", flush=True)
-                    self.chat_ids.remove(cid)
-                elif resp.status_code >= 400:
-                    print(f"[Telegram] sendPhoto {resp.status_code} on {cid}: {resp.text[:200]}", flush=True)
-                    self._send_text_fallback(cid, caption + "\n" + "\n".join(lines[:6]))
+                resp = requests.post(url, data=data, files=files, timeout=self.timeout)
+                if resp.ok:
+                    print(f"[Telegram] PNG sent to {cid} ({badge})", flush=True)
+                    any_ok = True
+                    continue
+                print(f"[Telegram] sendPhoto failed ({cid}) HTTP {resp.status_code}: {resp.text[:240]}", flush=True)
+                if self._post_text_fallback(cid, caption):
+                    any_ok = True
             except Exception as exc:
-                print(f"[Telegram] send_png error on {cid}: {exc}", flush=True)
-                self._send_text_fallback(cid, caption + "\n" + "\n".join(lines[:6]))
+                print(f"[Telegram] sendPhoto exception ({cid}): {exc}", flush=True)
+                if self._post_text_fallback(cid, caption):
+                    any_ok = True
+        return any_ok
 
     def send_morning_report(
         self,
         date_str: str,
-        ist_time: str,
+        time_str: str,
         global_sentiment: str,
-        watchlist: list[Any],
+        watchlist: list[str],
         capital: float = 100000.0,
         heatmap_note: str = "",
-    ) -> None:
+    ) -> bool:
         lines = [
-            f"Date: {date_str} | {ist_time} IST | Cap: Rs.{capital:,.2f}",
-            f"Global: {global_sentiment}",
+            f"Date: {date_str} | {time_str} IST | Cap: Rs.{capital:,.2f}",
+            f"Global Sentiment: {global_sentiment}",
+            f"Watchlist: {', '.join(watchlist[:8]) or 'NIFTY50'}",
         ]
         if heatmap_note:
-            lines.append(f"HeatMap: {heatmap_note}")
-        lines.extend(f"• {w}" for w in (watchlist or [])[:5])
-        self.send_png("MORNING BRIEF", lines, badge="OPEN", accent=(34, 197, 94))
+            lines.append(f"NSE Movers: {heatmap_note}")
+        return self.send_png("KING BOT MORNING BRIEF", lines, badge="MORNING", accent=(56, 189, 248))
 
-    def send_trade_report(
-        self,
-        trade: dict[str, Any],
-        capital: float = 100000.0,
-        capital_left: float | None = None,
-        allow_duplicate: bool = False,
-    ) -> None:
-        trade_id = str(trade.get("id") or "").strip()
-        if trade_id and not allow_duplicate and trade_id in self._sent_entry_ids:
-            return
-        entry_time = trade.get("entry_time") or trade.get("ist_time") or "n/a"
-        used = float(
-            trade.get("used_capital") or (float(trade.get("entry_price") or 0.0) * int(trade.get("qty") or 1))
-        )
-        left = capital - used if capital_left is None else capital_left
+    def send_trade_report(self, trade: dict, capital: float = 100000.0, capital_left: float = 0.0) -> bool:
         lines = [
-            f"Stock: {trade.get('stock', '')} | Option: {trade.get('option', '')} | Qty: {trade.get('qty', 1)}",
-            f"Taken: {entry_time} IST | Expiry: {trade.get('expiry', 'n/a')}",
-            f"Entry: Rs.{trade.get('entry_price', 0)} | Used: Rs.{used:,.2f} | Left: Rs.{left:,.2f}",
-            f"Gate: {trade.get('gate_note', 'ELIGIBLE')} | {trade.get('strategy', '')}",
+            f"Time: {trade.get('ist_time', '')} IST | {trade.get('stock', '')} {trade.get('option', '')}",
+            f"Strategy: {trade.get('strategy', '')} | Expiry: {trade.get('expiry', '')}",
+            f"Entry: Rs.{float(trade.get('entry_price') or 0):.2f} | Qty: {trade.get('qty', 0)}",
+            f"Used: Rs.{float(trade.get('used_capital') or 0):,.2f} | Left: Rs.{float(capital_left or 0):,.2f}",
+            f"Cap Base: Rs.{capital:,.2f} | Gate: {trade.get('gate_note', 'OK')}",
         ]
-        self.send_png("PAPER TRADE OPENED", lines, badge="ENTRY", accent=(56, 189, 248))
-        if trade_id:
-            self._sent_entry_ids.add(trade_id)
+        return self.send_png("KING BOT PAPER ENTRY", lines, badge="ENTRY", accent=(34, 197, 94))
 
-    def send_exit_report(
-        self,
-        trade: dict[str, Any],
-        capital: float = 100000.0,
-        allow_duplicate: bool = False,
-    ) -> None:
-        trade_id = str(trade.get("id") or "").strip()
-        if trade_id and not allow_duplicate and trade_id in self._sent_exit_ids:
-            return
-        entry_time = trade.get("entry_time") or trade.get("ist_time") or "n/a"
-        exit_time = trade.get("exit_time") or "n/a"
-        used = float(
-            trade.get("used_capital") or (float(trade.get("entry_price") or 0.0) * int(trade.get("qty") or 1))
-        )
+    def send_exit_report(self, trade: dict, capital: float = 100000.0) -> bool:
+        pnl = float(trade.get("net_pnl") or trade.get("pnl") or 0.0)
         lines = [
-            f"Stock: {trade.get('stock', '')} | Option: {trade.get('option', '')}",
-            f"Taken: {entry_time} IST | Exit: {exit_time} IST",
-            f"Cap: Rs.{capital:,.2f} | Used: Rs.{used:,.2f} | Exit: Rs.{trade.get('exit_price', 0)}",
-            f"Gross: Rs.{trade.get('gross_pnl', 0)} | Charges: Rs.{trade.get('charges', 0)} (GST Rs.{trade.get('gst', 0)})",
-            f"Net PnL: Rs.{trade.get('pnl', 0)} | Reason: {trade.get('exit_reason', '')}",
+            f"Time: {trade.get('exit_time') or trade.get('ist_time', '')} IST | {trade.get('stock', '')} {trade.get('option', '')}",
+            f"Reason: {trade.get('exit_reason', 'EXIT')} | Net P&L: Rs.{pnl:+,.2f}",
+            f"Charges: Rs.{float(trade.get('charges') or 0):.2f} | Cap Base: Rs.{capital:,.2f}",
         ]
-        self.send_png("PAPER TRADE CLOSED", lines, badge="EXIT", accent=(250, 204, 21))
-        if trade_id:
-            self._sent_exit_ids.add(trade_id)
+        return self.send_png("KING BOT PAPER EXIT", lines, badge="EXIT", accent=(251, 146, 60))
 
     def send_pnl_snapshot(
         self,
         label: str,
         date_str: str,
-        ist_time: str,
+        time_str: str,
         open_count: int,
         closed_count: int,
         gross_pnl: float,
         charges: float,
         gst: float,
-        net_pnl: float,
+        pnl: float,
         capital: float = 100000.0,
         used_capital: float = 0.0,
-    ) -> None:
+    ) -> bool:
         lines = [
-            f"Date: {date_str} | {ist_time} IST | Cap: Rs.{capital:,.2f} | Used: Rs.{used_capital:,.2f}",
-            f"Open: {open_count} | Closed: {closed_count}",
-            f"Gross: Rs.{gross_pnl:.2f} | Charges: Rs.{charges:.2f} (GST Rs.{gst:.2f})",
-            f"Net P&L: Rs.{net_pnl:.2f}",
+            f"{label} | {date_str} {time_str} IST",
+            f"Open: {open_count} | Closed: {closed_count} | Used: Rs.{used_capital:,.2f}",
+            f"Gross: Rs.{gross_pnl:+,.2f} | Charges: Rs.{charges:.2f} | GST: Rs.{gst:.2f}",
+            f"Net P&L: Rs.{pnl:+,.2f} | Cap: Rs.{capital:,.2f}",
         ]
-        self.send_png(f"P&L SNAPSHOT ({label})", lines, badge="PNL", accent=(34, 197, 94))
+        return self.send_png("KING BOT P&L SNAPSHOT", lines, badge="PNL", accent=(168, 85, 247))
 
     def send_eod_report(
         self,
@@ -215,26 +217,19 @@ class TelegramReportingBot:
         loss: int,
         pnl: float,
         best_strategy: str,
-        gross_pnl: float = 0.0,
-        charges: float = 0.0,
-        gst: float = 0.0,
-        trade_lines: list[str] | None = None,
-        closed_count: int = 0,
-        open_count: int = 0,
-        date_str: str = "",
+        gross_pnl: float,
+        charges: float,
+        gst: float,
+        trade_lines: list[str],
+        closed_count: int,
+        open_count: int,
+        date_str: str,
         capital: float = 100000.0,
-    ) -> None:
-        summary_lines = [
-            f"Date: {date_str or 'EOD'} | Cap: Rs.{capital:,.2f} | Taken: {trades}/{max_trades} (Cl:{closed_count} Op:{open_count})",
-            f"W: {winning} | L: {loss} | Best: {best_strategy}",
-            f"Gross: Rs.{gross_pnl:.2f} | Charges: Rs.{charges:.2f} (GST Rs.{gst:.2f})",
-            f"FINAL NET P&L: Rs.{pnl:.2f}",
-        ]
-        all_trades = list(trade_lines or [])
-        if not all_trades:
-            self.send_png("EOD FINAL REPORT", summary_lines, badge="EOD", accent=(168, 85, 247))
-            return
-        chunks = [all_trades[i : i + 6] for i in range(0, len(all_trades), 6)]
-        self.send_png("EOD FINAL P&L", summary_lines + chunks[0], badge="EOD", accent=(168, 85, 247))
-        for idx, chunk in enumerate(chunks[1:], start=2):
-            self.send_png(f"EOD TRADES ({idx}/{len(chunks)})", chunk, badge="EOD", accent=(168, 85, 247))
+    ) -> bool:
+        lines = [
+            f"Date: {date_str} | Trades: {trades}/{max_trades} (W:{winning} / L:{loss})",
+            f"Closed: {closed_count} | Open: {open_count} | Best: {best_strategy or 'N/A'}",
+            f"Gross: Rs.{gross_pnl:+,.2f} | Charges: Rs.{charges:.2f} | GST: Rs.{gst:.2f}",
+            f"Net P&L: Rs.{pnl:+,.2f} | Cap: Rs.{capital:,.2f}",
+        ] + [f"• {x}" for x in (trade_lines or [])[:5]]
+        return self.send_png("KING BOT EOD REPORT", lines, badge="EOD", accent=(59, 130, 246))
