@@ -88,6 +88,7 @@ class KingBot:
         self._last_zero_ltp_alert_ts = 0.0
         self._last_scan_ping_ts = 0.0
         self._eod_sent_date: str | None = None
+        self._startup_ping_sent_date: str | None = None
 
     def _day_marker_path(self, name: str) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(self.cfg.db_path)), name)
@@ -165,6 +166,10 @@ class KingBot:
         today_str = now.strftime("%Y-%m-%d")
         mode = self.timer.get_session(now)
 
+        if self._startup_ping_sent_date != today_str:
+            self._startup_ping_sent_date = today_str
+            _log(f"Session start | mode={mode.name} | targets={len(self.telegram_bot.chat_ids)}")
+
         if mode == SessionMode.PRE_MARKET_INTEL:
             if self.calendar_bot.check(now.date())["holiday"]:
                 return
@@ -241,6 +246,7 @@ class KingBot:
         trades_today = len(self.paper_engine.open_positions) + len(self.paper_engine.closed_trades)
         perm = self.risk_bot.check(mode, trades_today, self.cfg.allowed_instrument_type)
         if perm["permission"] in ("WAIT", "NEW TRADE BLOCKED", "BLOCKED") or not self.cfg.upstox_access_token:
+            _log(f"Skip entry scan | permission={perm['permission']} | has_token={bool(self.cfg.upstox_access_token)}")
             return
 
         active = self.timer.active_strategies(mode)
@@ -361,6 +367,8 @@ class KingBot:
                 trade, capital=self.cfg.paper_capital, capital_left=sizing["capital_left"]
             )
 
+        if scan_notes:
+            _log("Scan summary: " + " | ".join(scan_notes[:8]))
         if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
         self._maybe_send_scan_ping(now, mode, scan_notes)
