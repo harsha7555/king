@@ -258,7 +258,6 @@ class TelegramReportingBot:
         open_count: int,
         date_str: str,
         capital: float = 100000.0,
-        gate_summary: str = "",
     ) -> bool:
         lines = [
             f"Date: {date_str}",
@@ -269,8 +268,5 @@ class TelegramReportingBot:
             f"Charges: Rs.{charges:.2f} | GST: Rs.{gst:.2f}",
             f"Net P&L: Rs.{pnl:+,.2f}",
             f"Cap: Rs.{capital:,.2f}",
-        ]
-        if gate_summary:
-            lines.append(f"Gates: {gate_summary}")
-        lines.extend(f"• {x}" for x in (trade_lines or [])[:5])
+        ] + [f"• {x}" for x in (trade_lines or [])[:5]]
         return self.send_png("EOD REPORT", lines, badge="EOD", accent=(59, 130, 246))
