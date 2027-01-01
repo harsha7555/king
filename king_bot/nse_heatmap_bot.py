@@ -34,8 +34,12 @@ class NSEHeatMapBot:
             sess.headers.update(self._headers)
             sess.get(self.NSE_HOME, timeout=self.timeout)
             resp = sess.get(self.NIFTY50_API, timeout=self.timeout)
+            if resp.status_code == 404:
+                self._cached_at = now
+                return self._cached_data
             resp.raise_for_status()
-            rows = (resp.json() or {}).get("data") or []
+            payload = resp.json() if resp.text.strip().startswith("{") else {}
+            rows = (payload or {}).get("data") or []
         except Exception as exc:
             print(f"[HeatMap] NSE fetch failed ({exc}); keeping cache/fallback.", flush=True)
             return self._cached_data
