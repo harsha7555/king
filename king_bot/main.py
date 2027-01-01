@@ -1,5 +1,6 @@
 import os
 import time
+from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -25,7 +26,7 @@ from king_bot.strike_selection_bot import StrikeSelectionBot
 from king_bot.sudden_event_bot import SuddenEventBot
 from king_bot.technical_analysis_bot import TechnicalAnalysisBot
 from king_bot.telegram_reporting_bot import TelegramReportingBot
-from king_bot.universe_loader_bot import UniverseLoaderBot
+from king_bot.universe_loader_bot import MIDCAP_FO_KEYS, UniverseLoaderBot
 from king_bot.upstox_data_bot import UpstoxMarketDataBot
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -45,11 +46,12 @@ class KingBot:
         self.timer = ISTTimingController()
         self.data_bot = UpstoxMarketDataBot(cfg.upstox_access_token)
         self.universe_loader = UniverseLoaderBot(cfg.upstox_access_token)
+        max_sym = max(int(getattr(cfg, "max_scan_symbols", 32) or 32), 28)
         self.cfg.fo_stocks = self.universe_loader.build_universe(
             base_map=cfg.fo_stocks,
             extra_symbols=cfg.nifty50_symbols,
             mode=cfg.universe_mode,
-            max_symbols=cfg.max_scan_symbols,
+            max_symbols=max_sym,
         )
         self.calendar_bot = NSECalendarBot()
         self.heatmap_bot = NSEHeatMapBot()
@@ -267,38 +269,61 @@ class KingBot:
         ranked_stocks, heatmap_pct = self.heatmap_bot.rank_symbols(
             self.cfg.fo_stocks,
             ltp_map=ltp_map,
-            top_n=min(20, len(self.cfg.fo_stocks)),
+            top_n=len(self.cfg.fo_stocks),
         )
+
+        reason_cutoff = (os.getenv("KING_REASON_TAGS_AFTER_IST", "12:30") or "12:30").strip()
+        show_reason_tags = now.strftime("%H:%M") >= reason_cutoff
+        midcap_chain_cap = max(1, int(os.getenv("KING_MIDCAP_CHAIN_CAP", "3") or "3"))
+        midcap_chains_used = 0
+
         zero_ltp_contracts: list[str] = []
         scan_notes: list[str] = []
+        reason_counts: Counter[str] = Counter()
 
         for symbol, inst_key in ranked_stocks:
+            is_midcap = symbol in MIDCAP_FO_KEYS
             raw_candles = self.data_bot.get_intraday_candles(inst_key)
+            src_tag = "LIVE"
             ta_out = self.ta_bot.compute(raw_candles)
             df = ta_out if isinstance(ta_out, pd.DataFrame) else pd.DataFrame(ta_out or [])
             hist_ctx = self.history_bot.get_context(symbol, inst_key, fallback_df=df)
             if df.empty and not hist_ctx["seed_df"].empty:
                 df = self.ta_bot.compute(hist_ctx["seed_df"].to_dict("records"))
                 df = df if isinstance(df, pd.DataFrame) else pd.DataFrame(df or [])
+                src_tag = "SEED"
             if df.empty:
-                scan_notes.append(f"{symbol}: NO_CANDLES")
+                reason_counts["NO_CANDLES"] += 1
+                scan_notes.append(f"{symbol}:NO_CANDLES({src_tag})" if show_reason_tags else f"{symbol}: NO_CANDLES")
                 continue
 
             event_sig = self.sudden_bot.detect(symbol, df, headlines)
-            signal = event_sig or self.strategy_bot.evaluate(symbol, df, active)
+            signal, veto_reason = self.strategy_bot.evaluate_with_reason(symbol, df, active)
+            signal = event_sig or signal
             if not signal or signal["option_type"] not in self.cfg.allowed_option_types:
-                scan_notes.append(f"{symbol}: NO_SIGNAL")
+                code = veto_reason if show_reason_tags else "NO_SIGNAL"
+                reason_counts[code] += 1
+                scan_notes.append(f"{symbol}:{code}/{src_tag}" if show_reason_tags else f"{symbol}: NO_SIGNAL")
                 continue
 
             if not self.heatmap_bot.bias_aligned(
                 symbol, signal["option_type"], heatmap_pct, is_event_signal=bool(event_sig)
             ):
-                scan_notes.append(f"{symbol}: HM_BIAS_SKIP")
+                reason_counts["HM_BIAS_SKIP"] += 1
+                scan_notes.append(f"{symbol}:HM_BIAS_SKIP")
+                continue
+
+            if is_midcap and midcap_chains_used >= midcap_chain_cap:
+                reason_counts["MIDCAP_CAP"] += 1
+                scan_notes.append(f"{symbol}:MIDCAP_CAP")
                 continue
 
             exp_meta = self.data_bot.resolve_expiry_meta(inst_key)
             eff_expiry = exp_meta["expiry"]
             chain_raw = self.data_bot.get_option_chain(inst_key, eff_expiry)
+            if is_midcap:
+                midcap_chains_used += 1
+
             parsed = self.option_chain_bot.parse_chain(chain_raw, signal["option_type"])
             quote = ltp_map.get(inst_key, {}) if isinstance(ltp_map, dict) else {}
             spot = float(quote.get("last_price") or df["close"].iloc[-1])
@@ -312,7 +337,8 @@ class KingBot:
                 min_oi=self.cfg.min_oi,
             )
             if not chosen:
-                scan_notes.append(f"{symbol}: NO_STRIKE")
+                reason_counts["NO_STRIKE"] += 1
+                scan_notes.append(f"{symbol}:NO_STRIKE")
                 continue
 
             entry_price = float(chosen.get("ltp") or 0.0)
@@ -334,7 +360,8 @@ class KingBot:
                 is_event_signal=bool(event_sig),
             )
             if not eligible:
-                scan_notes.append(f"{symbol}: {gate_note}")
+                reason_counts[gate_note] += 1
+                scan_notes.append(f"{symbol}:{gate_note}")
                 continue
 
             lot_size = int(chosen.get("lot_size") or chosen.get("qty") or 1)
@@ -342,7 +369,9 @@ class KingBot:
                 entry_price, lot_size, self.paper_engine.open_positions, self.charges_bot
             )
             if not sizing.get("allowed"):
-                scan_notes.append(f"{symbol}: {sizing.get('reason')}")
+                reason_code = str(sizing.get("reason") or "SIZE_BLOCK")
+                reason_counts[reason_code] += 1
+                scan_notes.append(f"{symbol}:{reason_code}")
                 continue
 
             _greeks = self.greeks_bot.evaluate(chosen)
@@ -379,10 +408,13 @@ class KingBot:
             )
 
         if scan_notes:
-            _log("Scan summary: " + " | ".join(scan_notes[:10]))
+            tally = ", ".join(f"{k}={v}" for k, v in reason_counts.most_common(6))
+            suffix = f" | tally: {tally}" if (show_reason_tags and tally) else ""
+            _log("Scan summary: " + " | ".join(scan_notes[:10]) + suffix)
         if len(zero_ltp_contracts) >= ZERO_LTP_ALERT_THRESHOLD:
             self._send_zero_ltp_red_alert(now, zero_ltp_contracts)
-        self._maybe_send_scan_ping(now, mode, scan_notes)
+        ping_lines = scan_notes[:3] + ([f"Tally: {', '.join(f'{k}={v}' for k, v in reason_counts.most_common(4))}"] if reason_counts else [])
+        self._maybe_send_scan_ping(now, mode, ping_lines)
 
     def run_until_eod(self, expiry_date: str = "", interval_seconds: int = 60) -> None:
         while True:
