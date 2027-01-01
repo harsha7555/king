@@ -22,9 +22,22 @@ DEFAULT_NIFTY50_KEYS: dict[str, str] = {
     "WIPRO": "NSE_EQ|INE075A01022",
 }
 
+MIDCAP_FO_KEYS: dict[str, str] = {
+    "PERSISTENT": "NSE_EQ|INE071A01013",
+    "COFORGE": "NSE_EQ|INE591G01017",
+    "DIXON": "NSE_EQ|INE935N01020",
+    "POLYCAB": "NSE_EQ|INE455K01017",
+    "INDHOTEL": "NSE_EQ|INE053A01029",
+    "TRENT": "NSE_EQ|INE849A01020",
+    "LUPIN": "NSE_EQ|INE326A01037",
+    "AUROPHARMA": "NSE_EQ|INE406A01037",
+    "FEDERALBNK": "NSE_EQ|INE171A01029",
+    "CUMMINSIND": "NSE_EQ|INE298A01020",
+}
+
 INVALID_KEYS_TO_SKIP = {
-    "NSE_EQ|INE237A01028",  # KOTAKBANK (UDAPI100011 in latest run)
-    "NSE_EQ|INE296A01024",  # BAJFINANCE (UDAPI100011 in latest run)
+    "NSE_EQ|INE237A01028",  # KOTAKBANK
+    "NSE_EQ|INE296A01024",  # BAJFINANCE
 }
 
 
@@ -48,12 +61,19 @@ class UniverseLoaderBot:
                 out[s] = k
         return out
 
+    @staticmethod
+    def _parse_midcap_filter() -> set[str] | None:
+        raw = (os.getenv("KING_MIDCAP_SYMBOLS", "") or "").strip()
+        if not raw:
+            return None
+        return {s.strip().upper() for s in raw.split(",") if s.strip()}
+
     def build_universe(
         self,
         base_map: dict[str, str] | None = None,
         extra_symbols: Iterable[str] | None = None,
         mode: str = "NIFTY50",
-        max_symbols: int = 20,
+        max_symbols: int = 32,
     ) -> dict[str, str]:
         merged: dict[str, str] = dict(DEFAULT_NIFTY50_KEYS)
         for src in (base_map or {},):
@@ -63,6 +83,15 @@ class UniverseLoaderBot:
                 if s and k and k not in INVALID_KEYS_TO_SKIP:
                     merged[s] = k
 
+        include_midcaps = os.getenv("KING_INCLUDE_MIDCAPS", "1").strip().lower() in ("1", "true", "yes")
+        if include_midcaps:
+            allowed_mid = self._parse_midcap_filter()
+            for sym, key in MIDCAP_FO_KEYS.items():
+                if allowed_mid is not None and sym not in allowed_mid:
+                    continue
+                if sym not in merged and key not in INVALID_KEYS_TO_SKIP:
+                    merged[sym] = key
+
         for sym, key in self._parse_overrides().items():
             merged[sym] = key
 
@@ -71,10 +100,12 @@ class UniverseLoaderBot:
             if s and s not in merged and s in DEFAULT_NIFTY50_KEYS:
                 merged[s] = DEFAULT_NIFTY50_KEYS[s]
 
-        limit = max(1, int(max_symbols or 20))
+        limit = max(1, int(max_symbols or 32))
         out = dict(list(merged.items())[:limit])
+        mid_count = sum(1 for s in out if s in MIDCAP_FO_KEYS)
         print(
-            f"[UniverseLoader] Universe loaded | mode={mode} | count={len(out)} | "
+            f"[UniverseLoader] Universe loaded | mode={mode} | count={len(out)} "
+            f"(core={len(out) - mid_count}, midcap={mid_count}) | "
             f"symbols={list(out.keys())[:10]}...",
             flush=True,
         )
